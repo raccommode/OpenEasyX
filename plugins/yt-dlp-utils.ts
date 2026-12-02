@@ -1,7 +1,10 @@
 import { oldestMediaDate as mediaDate } from "../packages/media-date.js";
 import { ytDlpHeightSort } from "./hls-quality.js";
+import path from "node:path";
 import { spawnSync } from "node:child_process";
 import type { CommandDownloadRequest, LiveCam, LiveStream, MediaCandidate, PluginContext } from "../packages/plugin-sdk/index.js";
+
+const hlsFfmpegDir = process.env.EASYX_HLS_FFMPEG_DIR;
 
 export const liveCaptureArgs = ["-f", "matroska", "-cluster_time_limit", "2000", "-flush_packets", "1"];
 
@@ -149,6 +152,7 @@ export function ytDlpDownload(item: MediaCandidate, config: Record<string, unkno
     // providers known to return HLS rather than for every live extractor.
     const retry = options.hls ? ["-rw_timeout", "15000000", ...ffmpegHlsRetryArgs()] : [];
     if (retry.length) {
+      if (hlsFfmpegDir) args.push("--ffmpeg-location", hlsFfmpegDir);
       const inputOptions = retry.join(" ");
       // Alternate HLS renditions share a clock but can open on different segments.
       // yt-dlp's per-input options replace the general options for that input.
@@ -172,7 +176,8 @@ let hlsRetryArgs: string[] | undefined;
 export function ffmpegHlsRetryArgs(): string[] {
   if (hlsRetryArgs) return hlsRetryArgs;
   let help = "";
-  try { help = String(spawnSync("ffmpeg", ["-hide_banner", "-h", "demuxer=hls"], { encoding: "utf8", timeout: 10_000 }).stdout ?? ""); } catch { /* No FFmpeg. */ }
+  const ffmpeg = hlsFfmpegDir ? path.join(hlsFfmpegDir, "ffmpeg") : "ffmpeg";
+  try { help = String(spawnSync(ffmpeg, ["-hide_banner", "-h", "demuxer=hls"], { encoding: "utf8", timeout: 10_000 }).stdout ?? ""); } catch { /* No FFmpeg. */ }
   hlsRetryArgs = [...(help.includes("seg_max_retry") ? ["-seg_max_retry", "3"] : []), ...(help.includes("max_reload") ? ["-max_reload", "10"] : []), ...(help.includes("m3u8_hold_counters") ? ["-m3u8_hold_counters", "10"] : [])];
   return hlsRetryArgs;
 }

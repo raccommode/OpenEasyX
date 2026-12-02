@@ -9,6 +9,9 @@ COPY plugins ./plugins
 COPY packages ./packages
 RUN npm run build
 
+# Bookworm's FFmpeg 5 skips an HLS segment after a transient fetch error.
+FROM mwader/static-ffmpeg:8.1.2@sha256:33f770f812cbfc3de96c547157fc9faf8bd95a36481753439ffa761045167585 AS hls-ffmpeg
+
 FROM node:24-bookworm-slim
 ENV NODE_ENV=production PORT=3210 EASYX_DATA_DIR=/data EASYX_MEDIA_DIR=/media EASYX_EXTERNAL_PLUGINS_DIR=/plugins
 ENV PATH=/opt/easyx/bin:/opt/ofscraper/bin:$PATH
@@ -26,6 +29,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY package*.json ./
 RUN npm ci --omit=dev
+COPY --from=hls-ffmpeg /ffmpeg /ffprobe /opt/hls-ffmpeg/
+ENV EASYX_HLS_FFMPEG_DIR=/opt/hls-ffmpeg
 COPY --from=build /app/server ./server
 COPY --from=build /app/plugins ./plugins
 COPY --from=build /app/packages ./packages

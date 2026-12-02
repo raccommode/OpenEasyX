@@ -25,6 +25,8 @@ for attempt in {1..20}; do
   sleep 1
 done
 
+docker exec --user 99:100 "$container" node --import tsx plugins/chaturbate/recording-smoke.mjs
+
 # The dependency overrides must preserve the imports used by the authentication helper.
 docker exec "$container" /opt/ofscraper/bin/python -c 'from ofscraper.main.open import load; from ofscraper.data.api.init import getstatus; import idna, lxml.etree; print("OF-Scraper imports OK", idna.__version__, lxml.etree.LXML_VERSION)'
 docker exec "$container" sh -lc 'test "$(awk "/^Uid:/ { print \$2 }" /proc/1/status)" = 99 && test "$(cat /proc/1/comm)" = tini'
