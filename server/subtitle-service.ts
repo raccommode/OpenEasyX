@@ -47,7 +47,7 @@ export class SubtitleService {
   mediaStatus(mediaId: string) {
     const plugin = this.plugins.subtitleProvider();
     const settings = this.settingsFor(plugin);
-    const status = this.db.subtitleStatus(mediaId, settings.enabled);
+    const status = this.db.subtitleStatus(mediaId, settings.enabled, settings.automatic !== false);
     return status && { ...status, pluginEnabled: Boolean(plugin), targetLanguages: settings.languages, languages: plugin?.manifest.subtitleLanguages ?? [] };
   }
 
@@ -67,6 +67,16 @@ export class SubtitleService {
   retry(mediaId: string) {
     if (!this.settingsFor(this.plugins.subtitleProvider()).enabled) throw Object.assign(new Error("Enable automatic generation in the subtitle plugin first"), { statusCode: 409 });
     if (!this.db.retrySubtitleJob(mediaId)) throw Object.assign(new Error("Only failed subtitle jobs can be retried"), { statusCode: 409 });
+    return this.mediaStatus(mediaId);
+  }
+
+  /** Generate subtitles for one video now, even when automatic generation is off. */
+  generate(mediaId: string) {
+    const plugin = this.requirePlugin();
+    const settings = this.settingsFor(plugin);
+    if (!settings.enabled) throw Object.assign(new Error("Turn on subtitle generation in the subtitle plugin first"), { statusCode: 409 });
+    if (!settings.languages.length) throw Object.assign(new Error("Choose at least one subtitle language first"), { statusCode: 409 });
+    if (!this.db.requestSubtitleJob(mediaId, settings.languages)) throw Object.assign(new Error("Only videos in the library can get subtitles"), { statusCode: 404 });
     return this.mediaStatus(mediaId);
   }
 

@@ -15,6 +15,10 @@ export const settingsSchema = z.object({
   defaultScrapeIntervalMinutes: z.number().int().min(5).max(525600).optional(), defaultLiveIntervalSeconds: z.number().int().min(5).max(3600).optional(),
   outputPathTemplate: template("path").optional(), outputFilenameTemplate: template("filename").optional(),
   recordingPreset: z.enum(["source", "h264-high", "h264-small", "h265"]).optional(),
+  recordingPresetHd: z.enum(["", "source", "h264-high", "h264-small", "h265"]).optional(),
+  maxConcurrentEncodes: z.number().int().min(1).max(8).optional(),
+  segmentMaxMinutes: z.number().int().min(0).max(1440).optional(),
+  segmentMaxMegabytes: z.number().int().min(0).max(1_048_576).optional(),
 });
 
 export function downloadOutputPath(settings: Record<string, unknown>, item: DownloadItem, performer: string, site: string, originalFilename: string): string {
@@ -22,7 +26,7 @@ export function downloadOutputPath(settings: Record<string, unknown>, item: Down
   const stamp = (item.metadata.live === true
     ? firstMediaDate(item.downloadStartedAt, item.createdAt)
     : firstMediaDate(item.publishedAt, item.createdAt)) ?? "unknown";
-  const extension = item.metadata.live === true && item.mediaType === "video" && options.recordingPreset !== "source" ? ".mp4" : original.ext;
+  const extension = item.metadata.live === true && item.mediaType === "video" && (options.recordingPreset !== "source" || (options.recordingPresetHd !== "" && options.recordingPresetHd !== "source")) ? ".mp4" : original.ext;
   return renderOutputPath(options, {
     performer, site, filename: original.name, title: item.title || original.name, id: item.id,
     date: stamp.slice(0, 10), time: stamp.slice(11, 19).replaceAll(":", "-"), year: stamp.slice(0, 4), month: stamp.slice(5, 7), day: stamp.slice(8, 10),

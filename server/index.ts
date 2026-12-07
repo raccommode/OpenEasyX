@@ -25,6 +25,8 @@ import { registerLibraryRoutes } from "./library-routes.js";
 import { DubbingService } from "./dubbing-service.js";
 import { SubtitleService } from "./subtitle-service.js";
 import { settingsSchema } from "./output-settings.js";
+import { ReencodeService } from "./reencode.js";
+import { outputSettings as readOutputSettings } from "../packages/output-settings.js";
 import { exportBackup, importBackup, parseBackup } from "./backup.js";
 import { SourceSync } from "./source-sync.js";
 import { PerformerConflictError } from "./performer-conflict.js";
@@ -108,6 +110,19 @@ app.setErrorHandler((error, request, reply) => {
 
 await app.register(fastifyHttpProxy, { upstream: "http://127.0.0.1:6080", prefix: "/browser", websocket: true });
 const library = registerLibraryRoutes(app, libraryDb, catalog, db, dataDir, subtitles, dubbing);
+const reencoder = new ReencodeService({
+  mediaRoot: mediaDir, log: writeLog,
+  slot: (task) => queue.withEncodeSlot(readOutputSettings(db.getSettings()).maxConcurrentEncodes, task),
+  index: (relativePath, replacedPath) => catalog.indexStoredMedia(relativePath, replacedPath),
+});
+app.get<{ Params: { id: string } }>("/api/media/:id/reencode", async (request) => ({ job: reencoder.status(request.params.id) ?? null }));
+app.post<{ Params: { id: string }; Body: unknown }>("/api/media/:id/reencode", async (request) => {
+  const media = libraryDb.getMedia(request.params.id);
+  if (!media) throw Object.assign(new Error("Media not found"), { statusCode: 404 });
+  if (media.kind !== "video") throw Object.assign(new Error("Only videos can be re-encoded"), { statusCode: 400 });
+  const body = z.object({ preset: z.enum(["h264-high", "h264-small", "h265"]), keepOriginal: z.boolean().default(true) }).parse(request.body);
+  return { job: reencoder.start(media.id, media.relativePath, body.preset, body.keepOriginal) };
+});
 const sourceSync = new SourceSync(db, mediaDir, (id, url) => plugins.getScraper(id, url), (id) => plugins.context(id), (ids) => queue.applyStoredMediaDates(ids));
 registerPerformerMergeRoutes(app, db, libraryDb, dataDir, (id) => performerOperations.has(id) || performerRefreshStatus.running || discoveryStatus.running || db.listSources(id).some((source) => sourceSync.active.has(source.id)));
 
@@ -250,6 +265,7 @@ app.post<{ Params: { id: string }; Body: unknown }>("/api/plugins/:id/library/de
 });
 
 const recordingMaxHeightSchema = z.number().int().min(0).max(4320);
+const presetSchema = z.enum(["", "source", "h264-high", "h264-small", "h265"]);
 const liveCamQuerySchema = z.object({
   page: z.coerce.number().int().min(1).default(1), pageSize: z.coerce.number().int().min(1).max(48).default(24),
   providerId: z.preprocess((value) => value === "" ? undefined : value, z.string().trim().min(1).optional()), search: z.string().trim().max(120).optional(),
@@ -567,6 +583,7 @@ app.patch<{ Params: { id: string }; Body: unknown }>("/api/sources/:id", async (
     pluginId: z.string().min(1).optional(), label: z.string().trim().min(1).max(160).optional(), profileUrl: z.string().url().optional(), enabled: z.boolean().optional(),
     autoDownload: z.boolean().optional(), syncIntervalSeconds: z.number().int().min(5).max(31_536_000).optional(), syncIntervalMinutes: z.number().int().min(1).max(525600).optional(),
     recordingMaxHeight: recordingMaxHeightSchema.optional(),
+    recordingPreset: presetSchema.optional(), recordingPresetHd: presetSchema.optional(),
   }).parse(request.body);
   const current = db.getSource(request.params.id);
   if (!current) throw Object.assign(new Error("Source not found"), { statusCode: 404 });

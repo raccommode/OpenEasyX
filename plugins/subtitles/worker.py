@@ -148,6 +148,17 @@ def discover(targets: list[str]) -> None:
                 )
 
 
+def automatic_enabled() -> bool:
+    """False when only videos queued by hand should be processed."""
+    with connect() as con:
+        row = con.execute("SELECT value_json FROM settings WHERE key='subtitles'").fetchone()
+    try:
+        settings = json.loads(row[0]) if row else {}
+    except (ValueError, TypeError):
+        return True
+    return not (isinstance(settings, dict) and settings.get("automatic") is False)
+
+
 def next_job() -> sqlite3.Row | None:
     with connect() as con:
         row = con.execute("SELECT value_json FROM settings WHERE key='subtitles'").fetchone()
@@ -460,7 +471,8 @@ def main() -> None:
     targets = list(dict.fromkeys(code for code in json.loads(os.environ.get("EASYX_SUBTITLE_LANGUAGES", "[]")) if code in LANGUAGES))
     resume_jobs()
     while True:
-        discover(targets)
+        if automatic_enabled():
+            discover(targets)
         job = next_job()
         if not job:
             set_state("subtitle_worker_runtime", {"state": "idle", "heartbeat": now()})

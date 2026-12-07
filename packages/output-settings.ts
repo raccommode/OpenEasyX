@@ -5,7 +5,20 @@ export const recordingPresets = [
   { id: "h265", label: "H.265 / HEVC — efficient storage", description: "MP4, HEVC CRF 26, AAC 128 kb/s. Higher CPU usage; requires an HEVC-compatible player." },
 ] as const;
 export type RecordingPreset = typeof recordingPresets[number]["id"];
-export const outputDefaults = { outputPathTemplate: "{performer}/{site}", outputFilenameTemplate: "{filename}", recordingPreset: "source" as RecordingPreset };
+/** Recordings at or above this height use the high-resolution preset when one is configured. */
+export const highResolutionHeight = 1080;
+export type PresetChoice = RecordingPreset | "";
+export const outputDefaults = {
+  outputPathTemplate: "{performer}/{site}", outputFilenameTemplate: "{filename}", recordingPreset: "source" as RecordingPreset,
+  /** Preset for recordings of 1080p and above; "" = same as recordingPreset. */
+  recordingPresetHd: "" as PresetChoice,
+  /** How many recordings are re-encoded at once. */
+  maxConcurrentEncodes: 1,
+  /** A live recording is saved and restarted after this many minutes; 0 = no limit. */
+  segmentMaxMinutes: 0,
+  /** A live recording is saved and restarted after this many megabytes; 0 = no limit. */
+  segmentMaxMegabytes: 0,
+};
 export const outputTokens = ["performer", "site", "filename", "title", "id", "date", "time", "year", "month", "day"] as const;
 export type OutputSettings = typeof outputDefaults;
 export type OutputValues = Record<typeof outputTokens[number], string>;
@@ -30,7 +43,29 @@ export function outputSettings(values: Record<string, unknown>): OutputSettings 
     outputPathTemplate: typeof values.outputPathTemplate === "string" ? values.outputPathTemplate : outputDefaults.outputPathTemplate,
     outputFilenameTemplate: typeof values.outputFilenameTemplate === "string" ? values.outputFilenameTemplate : outputDefaults.outputFilenameTemplate,
     recordingPreset: recordingPresets.some((preset) => preset.id === values.recordingPreset) ? values.recordingPreset as RecordingPreset : "source",
+    recordingPresetHd: presetChoice(values.recordingPresetHd),
+    maxConcurrentEncodes: boundedInteger(values.maxConcurrentEncodes, 1, 8, outputDefaults.maxConcurrentEncodes),
+    segmentMaxMinutes: boundedInteger(values.segmentMaxMinutes, 0, 1440, 0),
+    segmentMaxMegabytes: boundedInteger(values.segmentMaxMegabytes, 0, 1_048_576, 0),
   };
+}
+
+function boundedInteger(value: unknown, min: number, max: number, fallback: number): number {
+  return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max ? value : fallback;
+}
+
+export function presetChoice(value: unknown): PresetChoice {
+  return recordingPresets.some((preset) => preset.id === value) ? value as RecordingPreset : "";
+}
+
+/**
+ * The preset for a recording of the given height. The performer's own choice wins over the
+ * global one, and recordings of 1080p and above may use a separate preset.
+ */
+export function presetForHeight(settings: Pick<OutputSettings, "recordingPreset" | "recordingPresetHd">, height: number | undefined, override?: { recordingPreset?: PresetChoice; recordingPresetHd?: PresetChoice }): RecordingPreset {
+  const standard = override?.recordingPreset || settings.recordingPreset;
+  const high = override?.recordingPresetHd || override?.recordingPreset || settings.recordingPresetHd || standard;
+  return height !== undefined && height >= highResolutionHeight ? high : standard;
 }
 
 export function renderOutputPath(settings: OutputSettings, values: OutputValues, extension: string): string {

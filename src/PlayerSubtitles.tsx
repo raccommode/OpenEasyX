@@ -78,7 +78,8 @@ function generationMessage(state: SubtitleState) {
     case "error": return state.error || "Subtitle generation failed";
     case "no_audio": return "No audio track detected";
     case "no_speech": return "No speech detected";
-    case "disabled": return "Automatic generation is paused";
+    case "disabled": return "Subtitle generation is paused";
+    case "manual": return "Not generated yet";
     default: return state.tracks.length ? "" : "No subtitle tracks yet";
   }
 }
@@ -90,10 +91,10 @@ export function PlayerSubtitles({ mediaId, state, selected, automatic, open, tog
   const [busy, setBusy] = useState(false);
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-  const retry = async () => {
+  const retry = async (action: "retry" | "generate" = "retry") => {
     setBusy(true);
     try {
-      const result = await api<SubtitleState>(`/api/media/${mediaId}/subtitles/retry`, { method: "POST" });
+      const result = await api<SubtitleState>(`/api/media/${mediaId}/subtitles/${action}`, { method: "POST" });
       if (alive.current) update(result);
     } catch (err) { if (alive.current) setNotice(err instanceof Error ? err.message : String(err)); }
     finally { if (alive.current) setBusy(false); }
@@ -111,6 +112,7 @@ export function PlayerSubtitles({ mediaId, state, selected, automatic, open, tog
       {state.tracks.length > 0 && <button className={activeChoice === "off" ? "active" : ""} aria-pressed={activeChoice === "off"} onClick={() => select("off")}><span>Off<small>Hide subtitles</small></span>{activeChoice === "off" && <Check/>}</button>}
       {message && <p role="status">{message}</p>}
       {state.pluginEnabled && state.status === "error" && <button disabled={busy} onClick={() => void retry()}><span>Retry generation</span><RefreshCw/></button>}
+      {state.pluginEnabled && state.status === "manual" && <button disabled={busy} onClick={() => void retry("generate")}><span>Generate subtitles<small>Run the local subtitle plugin on this video</small></span><Captions/></button>}
     </div>}
   </div>;
 }

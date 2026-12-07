@@ -3,7 +3,7 @@ import { Check, Cpu, Languages, LoaderCircle, Save, Trash2, X } from "lucide-rea
 import { ProcessingOrderField } from "../../src/ProcessingOrderField";
 import { api } from "../../src/api";
 
-type Settings = { enabled: boolean; languages: string[]; oldestFirst: boolean };
+type Settings = { enabled: boolean; languages: string[]; oldestFirst: boolean; automatic?: boolean };
 type CurrentJob = {
   title: string;
   progress: number;
@@ -39,8 +39,9 @@ function jobPhase(job: CurrentJob, languages: Overview["languages"]) {
   return job.sourceLanguage ? `Transcribing ${label(job.sourceLanguage)} audio` : "Transcribing audio";
 }
 
-function workerStatus({ settings, worker }: Overview) {
-  if (!settings.enabled) return "Automatic generation is paused";
+function workerStatus({ settings, worker, counts }: Overview) {
+  if (!settings.enabled) return "Subtitle generation is paused";
+  if (settings.automatic === false && !counts.pending && worker.state !== "processing") return "Manual mode: waiting for videos you choose";
   if (worker.state === "error") return worker.error || "The worker encountered an error";
   if (worker.state === "starting") return "Preparing the local subtitle worker…";
   if (!worker.heartbeat || Date.now() - Date.parse(worker.heartbeat) > 30_000) return "Waiting for the local worker";
@@ -93,8 +94,12 @@ export default function SubtitlePluginSettings({ name, close, uninstall }: { nam
         {!overview && !loadError && <p role="status"><LoaderCircle className="spin"/> Loading subtitle settings…</p>}
         {overview && settings && <div className="settings-stack">
           <section className="settings-card settings-hero">
-            <div><h3>Automatic subtitles</h3><p id="subtitle-scope">Detect the spoken language of each video and generate original-language subtitles locally. Applies to existing and newly added library videos.</p></div>
-            <button className={`settings-switch ${settings.enabled ? "active" : ""}`} role="switch" aria-label="Automatic subtitles" aria-describedby="subtitle-scope" aria-checked={settings.enabled} disabled={busy} onClick={() => setDraft({ ...settings, enabled: !settings.enabled })}><i/></button>
+            <div><h3>Subtitle generation</h3><p id="subtitle-scope">Detect the spoken language of a video and generate original-language subtitles locally. Turn this off to pause the worker completely.</p></div>
+            <button className={`settings-switch ${settings.enabled ? "active" : ""}`} role="switch" aria-label="Subtitle generation" aria-describedby="subtitle-scope" aria-checked={settings.enabled} disabled={busy} onClick={() => setDraft({ ...settings, enabled: !settings.enabled })}><i/></button>
+          </section>
+          <section className="settings-card settings-hero">
+            <div><h3>Process every video automatically</h3><p id="subtitle-automatic-hint">When off, nothing is generated on its own: open a video and choose “Generate subtitles” in the player's subtitle menu for the ones you want.</p></div>
+            <button className={`settings-switch ${settings.automatic !== false ? "active" : ""}`} role="switch" aria-label="Process every video automatically" aria-describedby="subtitle-automatic-hint" aria-checked={settings.automatic !== false} disabled={busy || !settings.enabled} onClick={() => setDraft({ ...settings, automatic: settings.automatic === false })}><i/></button>
           </section>
           <section className="settings-card">
             <div className="settings-section-head"><div><Languages/><span><h3 id="subtitle-languages">Translation languages</h3><p id="subtitle-language-hint">Choose any languages to add, or leave them all off for original subtitles only. The player prefers the first language you select.</p></span></div></div>

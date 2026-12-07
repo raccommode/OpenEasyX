@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { AlertTriangle, ArrowLeft, Cast, ChevronsLeft, ChevronsRight, FastForward, ZoomOut, Clock3, Grid3X3, Heart, LoaderCircle, Maximize, Minimize, Pause, Play, RefreshCw, Trash2, Volume2, VolumeX } from "lucide-react";
 import { dubbingStreamUrl, readyDub, PlayerDubbing, useMediaDubbing } from "./PlayerDubbing";
+import { PlayerReencode } from "./PlayerReencode";
 import { PlayerSubtitles, readSubtitlePreference, selectedSubtitleTrack, useMediaSubtitles } from "./PlayerSubtitles";
 import { api } from "./api";
 import { initialAutoplay, nextMediaId, PHOTO_AUTOPLAY_SECONDS, playerTime } from "./playback";
@@ -60,7 +61,7 @@ export function PlayerViewer({ media, context, autoStart = false, close, favorit
   const [autoplay, setAutoplay] = useState(() => initialAutoplay(media.kind, autoStart, readPlayerPreference("open-easyx.autoplay")));
   const [photoRemaining, setPhotoRemaining] = useState(PHOTO_AUTOPLAY_SECONDS); const [photoReady, setPhotoReady] = useState(false);
   const [deleting, setDeleting] = useState(false);
-  const [menu, setMenu] = useState<"audio" | "subtitles" | null>(null);
+  const [menu, setMenu] = useState<"audio" | "subtitles" | "reencode" | null>(null);
   const menuOpen = useRef(false); menuOpen.current = !!menu;
   const [preferredTrack, setPreferredTrack] = useState(() => readSubtitlePreference(readPlayerPreference("open-easyx.subtitle-track")));
   const { state: subtitles, update: updateSubtitles } = useMediaSubtitles(media.kind === "video" ? media.id : undefined);
@@ -352,6 +353,7 @@ export function PlayerViewer({ media, context, autoStart = false, close, favorit
         <div className="player-control-row"><div className="player-controls-left"><button className="player-icon-button" onClick={togglePlayback} aria-label={shownPlaying ? "Pause" : "Play"}>{shownPlaying ? <Pause fill="currentColor"/> : <Play fill="currentColor"/>}</button><div className="player-volume"><button className="player-icon-button" onClick={toggleMute} aria-label={muted || volume === 0 ? "Unmute" : "Mute"}>{muted || volume === 0 ? <VolumeX/> : <Volume2/>}</button><input aria-label="Volume" type="range" min="0" max="1" step="0.05" value={muted ? 0 : volume} onChange={(event) => { const element = video.current; if (!element) return; element.volume = Number(event.target.value); element.muted = element.volume === 0; }}/></div><span className="player-time"><b>{playerTime(shownTime)}</b><i>/</i><span>{playerTime(shownDuration)}</span></span></div>
           <div className="player-controls-right"><button className={`player-autoplay ${autoplay ? "active" : ""}`} aria-label="Autoplay" aria-pressed={autoplay} onClick={toggleAutoplay}><span>Auto</span><i/></button>
             <PlayerDubbing state={dubbing} selected={language} busy={switchingDub} open={menu === "audio"} toggle={() => { setMenu(menu === "audio" ? null : "audio"); setControls(true); autoHide.current?.cancel(); }} select={(code) => void switchDub(code, true)}/>
+            {media.kind === "video" && <PlayerReencode mediaId={media.id} open={menu === "reencode"} toggle={() => { setMenu(menu === "reencode" ? null : "reencode"); setControls(true); autoHide.current?.cancel(); }} setNotice={setNotice}/>}
             {subtitles && <PlayerSubtitles key={media.id} mediaId={media.id} state={subtitles} selected={subtitleTrack} automatic={preferredTrack === "auto"} open={menu === "subtitles"} toggle={() => { setMenu(menu === "subtitles" ? null : "subtitles"); setControls(true); autoHide.current?.cancel(); }} select={selectTrack} update={updateSubtitles} setNotice={setNotice}/>}
             <button disabled={choosingInitialDub} className={`player-icon-button player-cast-button ${cast.casting ? "active" : ""} ${cast.available ? "" : "unavailable"}`} onClick={() => cast.casting ? cast.stop() : void cast.start(shownTime)} aria-label={cast.casting ? `Stop casting to ${cast.device}` : "Cast to a TV"} title={cast.casting ? `Casting to ${cast.device}` : cast.available ? "Cast to a TV" : "Cast (see how to enable it)"}><Cast/></button>
             <button className="player-icon-button" onClick={() => void toggleFullscreen()} aria-label={fullscreen ? "Exit fullscreen" : "Enter fullscreen"}>{fullscreen ? <Minimize/> : <Maximize/>}</button></div></div></div>

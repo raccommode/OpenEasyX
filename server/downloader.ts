@@ -13,7 +13,7 @@ import type { PluginManager } from "./plugin-manager.js";
 import type { LogWriter } from "./log-store.js";
 import { filenameFromUrl, safeSegment } from "./utils.js";
 import { downloadOutputPath, recordingEncodingArgs, recordingSyncArgs } from "./output-settings.js";
-import { outputSettings } from "../packages/output-settings.js";
+import { outputSettings, presetForHeight } from "../packages/output-settings.js";
 import { canMatchVideoExcerpt, fingerprintVideo, verifyVideoContainment, videoFileStamp, type VideoFingerprint } from "./video-matching.js";
 import type { Source } from "./database.js";
 
@@ -36,6 +36,17 @@ type ActiveDownload = {
 
 /** How long a shutdown waits for live recordings to be saved. Docker's stop_grace_period should be longer. */
 export const SHUTDOWN_GRACE_MS = Math.max(5, Number(process.env.EASYX_SHUTDOWN_GRACE_SECONDS ?? 60) || 60) * 1000;
+
+function directoryBytes(directory: string): number {
+  let total = 0;
+  try {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const full = path.join(directory, entry.name);
+      total += entry.isDirectory() ? directoryBytes(full) : fs.statSync(full).size;
+    }
+  } catch { /* files appear and disappear while recording */ }
+  return total;
+}
 
 export class DownloadQueue {
   /** A cancelled download whose process ignores SIGTERM is killed after this delay. */
@@ -214,7 +225,10 @@ export class DownloadQueue {
 
   private async tick() {
     const max = concurrentDownloads(this.db.getSettings().maxConcurrentDownloads);
-    while (this.active.size < max) {
+    // A recording that is being re-encoded no longer needs its download slot, so the next
+    // segment (or another performer) can record while the encoder works.
+    const busy = () => [...this.active.values()].filter((control) => !control.encoding).length;
+    while (busy() < max) {
       const item = this.db.nextQueued();
       if (!item || this.active.has(item.id)) break;
       const control: ActiveDownload = { paused: false, live: item.metadata.live === true, priority: this.db.itemPriority(item.id), startedAt: Date.now() };
@@ -292,6 +306,7 @@ export class DownloadQueue {
       fs.mkdirSync(temporaryDirectory, { recursive: true, mode: 0o700 });
       temporary = path.join(temporaryDirectory, filename);
       let checksum: string;
+      let livePreset = presetForHeight(settings, undefined, source); let capturedPresetKnown = false;
       if (request.kind === "command") {
         const capturePath = captureInMatroska ? path.join(temporaryDirectory, LIVE_CAPTURE_NAME) : undefined;
         const commandPath = capturePath ?? temporary;
@@ -306,6 +321,7 @@ export class DownloadQueue {
         });
         let commandOutput = "", stalledBeforeMedia = false;
         control.recoverableCapture = Boolean(capturePath);
+        const splitTimer = item.metadata.live === true ? this.watchSegmentLimits(item, control, temporaryDirectory, settings) : undefined;
         try {
           commandOutput = await this.runCommandDownload(request.command, args, temporaryDirectory, item.expectedBytes, reportProgress, control, request.requireSuccessfulExit, capturePath ? (bytes) => {
             if (!bytes) {
@@ -320,7 +336,7 @@ export class DownloadQueue {
           if (stalledBeforeMedia && !capturedFile(temporaryDirectory)) throw new Error("Live capture timed out before any media was recorded");
           if (!capturePath || request.requireSuccessfulExit || control.action === "cancel" || control.action === "delete" || !capturedFile(temporaryDirectory)) throw error;
           this.writeLog?.("warn", "download", "Live extractor exited early; saving the recorded media", { itemId: item.id, error: error instanceof Error ? error.message : String(error) });
-        } finally { control.recoverableCapture = false; }
+        } finally { control.recoverableCapture = false; clearInterval(splitTimer); }
         if (control.action === "cancel" || control.action === "delete") throw new Error("Download cancelled");
         if (capturePath) {
           const captured = capturedFile(temporaryDirectory);
@@ -329,7 +345,8 @@ export class DownloadQueue {
           temporary = captured;
           control.action = undefined; control.encoding = true;
           if (control.escalation) clearTimeout(control.escalation);
-          if (settings.recordingPreset === "source") {
+          livePreset = presetForHeight(settings, await this.videoHeight(captured), source); capturedPresetKnown = true;
+          if (livePreset === "source") {
             await this.runCommandDownload("ffmpeg", remuxRecordingArgs(["-i", captured], output), temporaryDirectory, undefined, () => {}, control, true);
             temporary = output;
           }
@@ -355,12 +372,16 @@ export class DownloadQueue {
         checksum = hash.digest("hex");
       }
       if (["cancel", "delete"].includes(control.action ?? "")) throw new Error("Download cancelled");
-      if (item.mediaType === "video" && item.metadata.live === true && settings.recordingPreset !== "source") {
+      if (item.mediaType === "video" && item.metadata.live === true && !capturedPresetKnown) livePreset = presetForHeight(settings, await this.videoHeight(temporary), source);
+      if (item.mediaType === "video" && item.metadata.live === true && livePreset !== "source") {
         const encoded = path.join(temporaryDirectory, "encoded.mp4");
         control.action = undefined; control.encoding = true;
         this.db.setItemStatus(item.id, "downloading", { progress: 0.99 });
-        this.writeLog?.("info", "download", "Encoding live recording", { itemId: item.id, preset: settings.recordingPreset });
-        await this.runCommandDownload("ffmpeg", recordingEncodingArgs(settings.recordingPreset, temporary, encoded), temporaryDirectory, undefined, () => {}, control);
+        this.writeLog?.("info", "download", "Encoding live recording", { itemId: item.id, preset: livePreset });
+        await this.withEncodeSlot(settings.maxConcurrentEncodes, async () => {
+          if (control.action === "cancel" || control.action === "delete") return;
+          await this.runCommandDownload("ffmpeg", recordingEncodingArgs(livePreset, temporary, encoded), temporaryDirectory, undefined, () => {}, control);
+        });
         if (control.action === "cancel" || control.action === "delete") throw new Error("Encoding cancelled");
         if (!fs.existsSync(encoded) || !fs.statSync(encoded).size) throw new Error("Encoder completed without producing a media file");
         fs.unlinkSync(temporary); temporary = encoded;
@@ -484,6 +505,45 @@ export class DownloadQueue {
       if (temporaryDirectory && !preserveTemporary) fs.rmSync(temporaryDirectory, { recursive: true, force: true });
       if (control.action === "delete") this.db.deleteItem(item.id);
     }
+  }
+
+  private encodeRunning = 0;
+  private encodeWaiters: Array<() => void> = [];
+
+  /** Run an encode when fewer than `limit` encodes are running; others wait their turn. */
+  async withEncodeSlot<T>(limit: number, task: () => Promise<T>): Promise<T> {
+    while (this.encodeRunning >= limit) await new Promise<void>((resolve) => this.encodeWaiters.push(resolve));
+    this.encodeRunning += 1;
+    try { return await task(); }
+    finally { this.encodeRunning -= 1; this.encodeWaiters.shift()?.(); }
+  }
+
+  /** Height of the first video stream, or undefined when it cannot be probed. */
+  private async videoHeight(file: string): Promise<number | undefined> {
+    try {
+      const probe = await this.capture("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height", "-of", "json", file]);
+      const height = Number((JSON.parse(probe.stdout.toString("utf8")) as { streams?: Array<{ height?: number }> }).streams?.[0]?.height);
+      return Number.isFinite(height) && height > 0 ? height : undefined;
+    } catch { return undefined; }
+  }
+
+  /**
+   * Saves a live recording and lets the next check start a new video once it reaches the
+   * configured duration or size. The room stays eligible: this is "Stop and save", not cancel.
+   */
+  private watchSegmentLimits(item: DownloadItem, control: ActiveDownload, directory: string, settings: ReturnType<typeof outputSettings>) {
+    const maxMs = settings.segmentMaxMinutes * 60_000; const maxBytes = settings.segmentMaxMegabytes * 1024 * 1024;
+    if (!maxMs && !maxBytes) return undefined;
+    const started = Date.now();
+    const timer = setInterval(() => {
+      if (control.action || control.paused || control.encoding) return;
+      const reason = maxMs && Date.now() - started >= maxMs ? "duration" : maxBytes && directoryBytes(directory) >= maxBytes ? "size" : undefined;
+      if (!reason) return;
+      this.writeLog?.("info", "download", "Recording reached its segment limit; saving it and starting a new video", { itemId: item.id, title: item.title, reason });
+      try { this.stopRecording(item.id); } catch { /* already finishing */ }
+    }, 5000);
+    timer.unref();
+    return timer;
   }
 
   /** Use decoded sample counts: MP4 stretches packet durations over missing audio,

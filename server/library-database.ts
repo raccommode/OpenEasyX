@@ -50,7 +50,7 @@ export type LibraryQuery = {
   pageSize?: number;
 };
 
-export type SubtitleSettings = { enabled: boolean; languages: string[]; oldestFirst?: boolean };
+export type SubtitleSettings = { enabled: boolean; languages: string[]; oldestFirst?: boolean; /** false = only videos queued by hand are processed */ automatic?: boolean };
 export type DownloaderSettings = { host: string; port: number };
 export const DEFAULT_DOWNLOADER_SETTINGS: DownloaderSettings = { host: "localhost", port: 3210 };
 export type PerformerSummary = { name: string; count: number; videos: number; images: number; coverId: string };
@@ -564,15 +564,16 @@ export class LibraryDatabase {
 
   subtitleSettings(defaultEnabled = false): SubtitleSettings {
     const row = this.sqlite.prepare("SELECT value_json FROM settings WHERE key='subtitles'").get() as { value_json: string } | undefined;
-    if (!row) return { enabled: defaultEnabled, languages: [], oldestFirst: true };
+    if (!row) return { enabled: defaultEnabled, languages: [], oldestFirst: true, automatic: true };
     try {
       const value = JSON.parse(row.value_json) as Partial<SubtitleSettings>;
       return {
         enabled: value.enabled === true,
         oldestFirst: value.oldestFirst !== false,
+        automatic: value.automatic !== false,
         languages: Array.isArray(value.languages) ? [...new Set(value.languages.filter(isSubtitleLanguageCode))] : [],
       };
-    } catch { return { enabled: false, languages: [], oldestFirst: true }; }
+    } catch { return { enabled: false, languages: [], oldestFirst: true, automatic: true }; }
   }
 
   storedDownloaderSettings(): DownloaderSettings | undefined {
@@ -601,6 +602,7 @@ export class LibraryDatabase {
   setSubtitleSettings(value: SubtitleSettings) {
     const normalized: SubtitleSettings = {
       oldestFirst: value.oldestFirst ?? this.subtitleSettings().oldestFirst,
+      automatic: value.automatic ?? this.subtitleSettings().automatic,
       enabled: value.enabled === true,
       languages: [...new Set(value.languages.filter(isSubtitleLanguageCode))],
     };
@@ -620,14 +622,14 @@ export class LibraryDatabase {
       }));
   }
 
-  subtitleStatus(mediaId: string, generationEnabled: boolean) {
+  subtitleStatus(mediaId: string, generationEnabled: boolean, automatic = true) {
     const media = this.getMedia(mediaId);
     if (!media) return undefined;
     if (media.kind !== "video") return { status: "not_applicable", progress: 0, sourceLanguage: "", error: "", tracks: [] };
     const job = this.sqlite.prepare("SELECT * FROM subtitle_jobs WHERE media_id=?").get(mediaId) as Record<string, unknown> | undefined;
     const tracks = this.subtitleTracks(mediaId).map((track) => ({ ...track, url: `/api/media/${mediaId}/subtitles/${track.id}.vtt` }));
     return {
-      status: generationEnabled ? String(job?.status ?? "queued") : "disabled",
+      status: generationEnabled ? (job ? String(job.status) : automatic ? "queued" : "manual") : "disabled",
       progress: generationEnabled && job ? Number(job.progress) : 0,
       sourceLanguage: job ? String(job.source_language) : "",
       error: generationEnabled && job ? String(job.last_error) : "",
@@ -647,6 +649,20 @@ export class LibraryDatabase {
   retrySubtitleJob(mediaId: string) {
     return this.sqlite.prepare(`UPDATE subtitle_jobs SET status='queued', attempts=0, progress=0, last_error='', completed_at=NULL, updated_at=?
       WHERE media_id=? AND status='error'`).run(new Date().toISOString(), mediaId).changes > 0;
+  }
+
+  /** Queue one video for subtitle generation, whatever the automatic setting is. */
+  requestSubtitleJob(mediaId: string, languages: string[]): boolean {
+    const media = this.sqlite.prepare("SELECT id,size,modified_at FROM media WHERE id=? AND kind='video' AND missing=0").get(mediaId) as { id: string; size: number; modified_at: string } | undefined;
+    if (!media) return false;
+    const requested = JSON.stringify([...new Set(languages)].sort());
+    const fingerprint = `${media.size}:${media.modified_at}`; const stamp = new Date().toISOString();
+    const existing = this.sqlite.prepare("SELECT status FROM subtitle_jobs WHERE media_id=?").get(mediaId) as { status: string } | undefined;
+    if (existing && ["queued", "running"].includes(existing.status)) return true;
+    if (existing) this.sqlite.prepare(`UPDATE subtitle_jobs SET fingerprint=?,requested_languages_json=?,status='queued',phase='',target_language='',source_language='',
+      source_language_probability=0,progress=0,attempts=0,last_error='',completed_at=NULL,updated_at=? WHERE media_id=?`).run(fingerprint, requested, stamp, mediaId);
+    else this.sqlite.prepare("INSERT INTO subtitle_jobs(media_id,fingerprint,requested_languages_json,status,updated_at) VALUES(?,?,?,'queued',?)").run(mediaId, fingerprint, requested, stamp);
+    return true;
   }
 
   setSubtitleWorkerState(state: "starting" | "error", error?: string) {

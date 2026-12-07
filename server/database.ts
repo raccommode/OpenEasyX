@@ -7,6 +7,7 @@ import { firstMediaDate, oldestMediaDate, validMediaDate } from "../packages/med
 import { outputDefaults } from "../packages/output-settings.js";
 import type { VideoFingerprint } from "./video-matching.js";
 import { profileIdentity, type PerformerConflict } from "../packages/profile-identity.js";
+import { presetChoice, type PresetChoice } from "../packages/output-settings.js";
 import { PerformerConflictError } from "./performer-conflict.js";
 
 export type Performer = {
@@ -25,6 +26,10 @@ export type Source = {
   syncIntervalSeconds: number; lastSyncedAt?: string; nextSyncAt?: string; lastError?: string;
   /** Maximum live recording height for this performer and plugin; 0 = automatic (highest available). */
   recordingMaxHeight: number;
+  /** Re-encoding preset for this performer's recordings; "" = use the global setting. */
+  recordingPreset: PresetChoice;
+  /** Preset for 1080p and above recordings of this performer; "" = follow recordingPreset / the global setting. */
+  recordingPresetHd: PresetChoice;
 };
 
 export type PerformerInput = { name: string; aliases?: string[]; imageUrl?: string | null };
@@ -150,6 +155,8 @@ export class Database {
       this.sqlite.exec("UPDATE sources SET sync_interval_seconds=sync_interval_minutes*60");
     }
     if (!sourceColumns.has("recording_max_height")) this.sqlite.exec("ALTER TABLE sources ADD COLUMN recording_max_height INTEGER NOT NULL DEFAULT 0");
+    if (!sourceColumns.has("recording_preset")) this.sqlite.exec("ALTER TABLE sources ADD COLUMN recording_preset TEXT NOT NULL DEFAULT ''");
+    if (!sourceColumns.has("recording_preset_hd")) this.sqlite.exec("ALTER TABLE sources ADD COLUMN recording_preset_hd TEXT NOT NULL DEFAULT ''");
     const itemColumns = new Set((this.sqlite.prepare("PRAGMA table_info(items)").all() as Array<{ name: string }>).map((column) => column.name));
     if (!itemColumns.has("original_external_id")) this.sqlite.exec("ALTER TABLE items ADD COLUMN original_external_id TEXT");
     if (!itemColumns.has("visual_hash")) this.sqlite.exec("ALTER TABLE items ADD COLUMN visual_hash TEXT");
@@ -493,7 +500,7 @@ export class Database {
     return row ? this.mapSource(row) : undefined;
   }
 
-  updateSource(sourceId: string, values: Partial<Pick<Source, "pluginId" | "label" | "profileUrl" | "domain" | "enabled" | "autoDownload" | "scrapeEnabled" | "syncIntervalSeconds" | "recordingMaxHeight">> & { scraperPluginId?: string | null }) {
+  updateSource(sourceId: string, values: Partial<Pick<Source, "pluginId" | "label" | "profileUrl" | "domain" | "enabled" | "autoDownload" | "scrapeEnabled" | "syncIntervalSeconds" | "recordingMaxHeight" | "recordingPreset" | "recordingPresetHd">> & { scraperPluginId?: string | null }) {
     const source = this.getSource(sourceId); if (!source) return undefined;
     // Refreshing an already stored account must not turn a legacy conflict into
     // a runtime failure. New associations still require an explicit merge.
@@ -508,6 +515,8 @@ export class Database {
         Math.max(1, Math.round((values.syncIntervalSeconds ?? source.syncIntervalSeconds) / 60)), now(), sourceId);
     if (values.profileUrl !== undefined) this.sqlite.prepare("UPDATE sources SET profile_key=? WHERE id=?").run(profileIdentity(values.profileUrl) ?? null, sourceId);
     if (values.recordingMaxHeight !== undefined) this.sqlite.prepare("UPDATE sources SET recording_max_height=? WHERE id=?").run(Math.max(0, Math.trunc(values.recordingMaxHeight)), sourceId);
+    if (values.recordingPreset !== undefined) this.sqlite.prepare("UPDATE sources SET recording_preset=? WHERE id=?").run(presetChoice(values.recordingPreset), sourceId);
+    if (values.recordingPresetHd !== undefined) this.sqlite.prepare("UPDATE sources SET recording_preset_hd=? WHERE id=?").run(presetChoice(values.recordingPresetHd), sourceId);
     return this.getSource(sourceId);
   }
 
@@ -534,7 +543,8 @@ export class Database {
       label: row.label, profileUrl: row.profile_url, domain: row.domain, enabled: !!row.enabled, autoDownload: !!row.auto_download,
       scraperPluginId: row.scraper_plugin_id ?? undefined, scrapeEnabled: !!row.scrape_enabled,
       syncIntervalSeconds: row.sync_interval_seconds ?? row.sync_interval_minutes * 60, lastSyncedAt: row.last_synced_at ?? undefined, nextSyncAt: row.next_sync_at ?? undefined, lastError: row.last_error ?? undefined,
-      recordingMaxHeight: Number(row.recording_max_height ?? 0) || 0 };
+      recordingMaxHeight: Number(row.recording_max_height ?? 0) || 0,
+      recordingPreset: presetChoice(row.recording_preset), recordingPresetHd: presetChoice(row.recording_preset_hd) };
   }
 
   /** Explicitly reconsider rediscovered missing media; ordinary scans keep deletion history. */

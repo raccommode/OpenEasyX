@@ -98,13 +98,15 @@ export function registerLibraryRoutes(app: FastifyInstance<any, any, any, any>, 
   });
   app.get<{ Params: { id: string } }>("/api/media/:id", async (request) => payload(requiredMedia(request.params.id)));
 
-  app.put<{ Body: { enabled?: unknown; languages?: unknown; oldestFirst?: unknown } }>("/api/settings/subtitles", async (request) => {
+  app.put<{ Body: { enabled?: unknown; languages?: unknown; oldestFirst?: unknown; automatic?: unknown } }>("/api/settings/subtitles", async (request) => {
     if (typeof request.body?.enabled !== "boolean" || !Array.isArray(request.body.languages)) throw Object.assign(new Error("enabled must be a boolean and languages must be an array"), { statusCode: 400 });
     const languages: unknown[] = request.body.languages;
     if (!languages.every((item): item is string => typeof item === "string")) throw Object.assign(new Error("Languages must be an array of language codes"), { statusCode: 400 });
     const oldestFirst = request.body.oldestFirst;
     if (oldestFirst !== undefined && typeof oldestFirst !== "boolean") throw Object.assign(new Error("oldestFirst must be a boolean"), { statusCode: 400 });
-    return subtitles.configure({ enabled: request.body.enabled, languages, oldestFirst });
+    const automatic = request.body.automatic;
+    if (automatic !== undefined && typeof automatic !== "boolean") throw Object.assign(new Error("automatic must be a boolean"), { statusCode: 400 });
+    return subtitles.configure({ enabled: request.body.enabled, languages, oldestFirst, automatic });
   });
   app.get("/api/dubbing/status", async () => dubbing?.overview() ?? { languages: [], selected: [], oldestFirst: false, lipSync: false, current: null, errors: [] });
   app.get<{ Params: { id: string } }>("/api/media/:id/dubbing", async ({ params }) => dubbing?.status(requiredMedia(params.id)) ?? { installed: false, variants: [] });
@@ -119,6 +121,10 @@ export function registerLibraryRoutes(app: FastifyInstance<any, any, any, any>, 
   app.post<{ Params: { id: string } }>("/api/media/:id/subtitles/retry", async (request) => {
     requiredMedia(request.params.id);
     return subtitles.retry(request.params.id);
+  });
+  app.post<{ Params: { id: string } }>("/api/media/:id/subtitles/generate", async (request) => {
+    requiredMedia(request.params.id);
+    return subtitles.generate(request.params.id);
   });
   const subtitleByteLimit = 6 * 1024 * 1024;
   app.put<{ Params: { id: string; language: string }; Body: { content?: unknown; label?: unknown } }>("/api/media/:id/subtitles/:language", { bodyLimit: 2 * subtitleByteLimit + 4096 }, async (request) => {
