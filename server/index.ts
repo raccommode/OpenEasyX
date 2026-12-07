@@ -128,7 +128,7 @@ registerPerformerMergeRoutes(app, db, libraryDb, dataDir, (id) => performerOpera
 
 app.get("/api/health", async () => ({ ok: true, product: "Open EasyX", version: appVersion, plugins: plugins.list().length, library: libraryDb.stats().total, scan: catalog.status }));
 app.get("/api/version", async () => ({ version: appVersion }));
-app.get("/api/dashboard", async () => ({ stats: db.stats(), performers: db.listPerformers(), sources: db.listSources(), items: db.listItems(30) }));
+app.get("/api/dashboard", async () => ({ stats: db.stats(), performers: db.listPerformers(), groups: db.listGroups(), sources: db.listSources(), items: db.listItems(30) }));
 app.get<{ Querystring: Record<string, string | undefined> }>("/api/logs", async (request) => {
   const query = z.object({ limit: z.coerce.number().int().min(1).max(1_000).default(500), level: z.enum(["debug", "info", "warn", "error"]).optional(), search: z.string().trim().max(200).optional() }).parse(request.query);
   return { entries: logStore.list(query) };
@@ -368,6 +368,11 @@ const performerEditorSchema = z.object({
   name: z.string().trim().min(1).max(160), aliases: z.array(z.string().trim().min(1).max(160)).max(100).default([]),
   imageUrl: z.union([z.string().url().max(4096), localPerformerImageUrl, storedPerformerImageUrl, z.literal(""), z.null()]).optional(),
 });
+const presetField = z.enum(["", "source", "h264-high", "h264-small", "h265"]);
+const groupSchema = z.object({
+  name: z.string().trim().min(1).max(120), recordingPreset: presetField, recordingPresetHd: presetField,
+  segmentMaxMinutes: z.number().int().min(0).max(1440).nullable(), segmentMaxMegabytes: z.number().int().min(0).max(1_048_576).nullable(),
+});
 const manualPluginId = "org.easyx.manual";
 const performerImagesDir = path.join(dataDir, "performer-images");
 
@@ -437,8 +442,36 @@ app.post<{ Body: unknown }>("/api/performers", async (request) => {
   const body = performerEditorSchema.parse(request.body);
   if (typeof body.imageUrl === "string" && body.imageUrl.startsWith("/api/")) throw Object.assign(new Error("Choose a local image after creating the performer"), { statusCode: 400 });
   if (db.getPerformerByName(body.name)) throw Object.assign(new Error("A performer with this name already exists"), { statusCode: 409 });
+  const groupId = z.object({ groupId: z.string().min(1).max(80).nullish() }).parse(request.body).groupId ?? null;
+  if (groupId && !db.getGroup(groupId)) throw Object.assign(new Error("Group not found"), { statusCode: 404 });
   const performer = db.createPerformer({ ...body, imageUrl: body.imageUrl || null });
   ensurePerformerDirectory(mediaDir, performer.name);
+  return groupId ? db.setPerformerGroup(performer.id, groupId)! : performer;
+});
+app.get("/api/groups", async () => db.listGroups());
+app.post<{ Body: unknown }>("/api/groups", async (request) => {
+  const body = groupSchema.partial({ recordingPreset: true, recordingPresetHd: true, segmentMaxMinutes: true, segmentMaxMegabytes: true })
+    .extend({ performerIds: z.array(z.string()).max(1000).default([]) }).parse(request.body);
+  const { performerIds, ...values } = body;
+  for (const performerId of performerIds) if (!db.getPerformer(performerId)) throw Object.assign(new Error("Performer not found"), { statusCode: 404 });
+  const group = db.createGroup(values);
+  for (const performerId of performerIds) db.setPerformerGroup(performerId, group.id);
+  return db.getGroup(group.id);
+});
+app.patch<{ Params: { id: string }; Body: unknown }>("/api/groups/:id", async (request) => {
+  const body = groupSchema.partial().parse(request.body);
+  const group = db.updateGroup(request.params.id, body);
+  if (!group) throw Object.assign(new Error("Group not found"), { statusCode: 404 });
+  return group;
+});
+app.delete<{ Params: { id: string } }>("/api/groups/:id", async (request) => {
+  if (!db.deleteGroup(request.params.id)) throw Object.assign(new Error("Group not found"), { statusCode: 404 });
+  return { deleted: true };
+});
+app.put<{ Params: { id: string }; Body: unknown }>("/api/performers/:id/group", async (request) => {
+  const body = z.object({ groupId: z.string().min(1).max(80).nullable() }).parse(request.body);
+  const performer = db.setPerformerGroup(request.params.id, body.groupId);
+  if (!performer) throw Object.assign(new Error("Performer not found"), { statusCode: 404 });
   return performer;
 });
 app.get<{ Params: { id: string } }>("/api/performers/:id/image", async (request, reply) => {

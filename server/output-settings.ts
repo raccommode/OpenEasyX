@@ -4,7 +4,7 @@ import { firstMediaDate } from "../packages/media-date.js";
 import path from "node:path";
 import { z } from "zod";
 import type { DownloadItem } from "./database.js";
-import { outputSettings, renderOutputPath, validateOutputTemplate, type RecordingPreset } from "../packages/output-settings.js";
+import { highResolutionHeight, outputSettings, presetForHeight, renderOutputPath, validateOutputTemplate, type PresetOverride, type RecordingPreset } from "../packages/output-settings.js";
 
 const template = (kind: "path" | "filename") => z.string().superRefine((value, context) => {
   const message = validateOutputTemplate(value, kind); if (message) context.addIssue({ code: "custom", message });
@@ -21,12 +21,12 @@ export const settingsSchema = z.object({
   segmentMaxMegabytes: z.number().int().min(0).max(1_048_576).optional(),
 });
 
-export function downloadOutputPath(settings: Record<string, unknown>, item: DownloadItem, performer: string, site: string, originalFilename: string): string {
+export function downloadOutputPath(settings: Record<string, unknown>, item: DownloadItem, performer: string, site: string, originalFilename: string, ...overrides: Array<PresetOverride | undefined>): string {
   const options = outputSettings(settings); const original = path.parse(originalFilename);
   const stamp = (item.metadata.live === true
     ? firstMediaDate(item.downloadStartedAt, item.createdAt)
     : firstMediaDate(item.publishedAt, item.createdAt)) ?? "unknown";
-  const extension = item.metadata.live === true && item.mediaType === "video" && (options.recordingPreset !== "source" || (options.recordingPresetHd !== "" && options.recordingPresetHd !== "source")) ? ".mp4" : original.ext;
+  const extension = item.metadata.live === true && item.mediaType === "video" && [undefined, highResolutionHeight].some((height) => presetForHeight(options, height, ...overrides) !== "source") ? ".mp4" : original.ext;
   return renderOutputPath(options, {
     performer, site, filename: original.name, title: item.title || original.name, id: item.id,
     date: stamp.slice(0, 10), time: stamp.slice(11, 19).replaceAll(":", "-"), year: stamp.slice(0, 4), month: stamp.slice(5, 7), day: stamp.slice(8, 10),

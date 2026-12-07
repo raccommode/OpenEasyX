@@ -41,6 +41,8 @@ export type LibraryQuery = {
   dubbing?: string;
   kind?: MediaKind | "";
   performer?: string;
+  /** Restrict to these performer folders (a group's members); an empty list matches nothing. */
+  performers?: string[];
   source?: string;
   favorite?: boolean;
   history?: boolean;
@@ -428,6 +430,10 @@ export class LibraryDatabase {
     }
     if (query.kind) { where.push("m.kind=?"); values.push(query.kind); }
     if (query.performer) { where.push("m.performer=? COLLATE NOCASE"); values.push(query.performer); }
+    if (query.performers) {
+      if (!query.performers.length) where.push("0");
+      else { where.push(`m.performer COLLATE NOCASE IN (${query.performers.map(() => "?").join(",")})`); values.push(...query.performers); }
+    }
     if (query.source) { where.push("m.source=? COLLATE NOCASE"); values.push(query.source); }
     if (query.favorite) where.push("COALESCE(p.favorite,0)=1");
     if (query.history) where.push("p.last_viewed_at IS NOT NULL");
@@ -553,7 +559,7 @@ export class LibraryDatabase {
     return rows.map((row) => row.language);
   }
 
-  facets(query: Pick<LibraryQuery, "performer" | "watched" | "subtitles" | "dubbing"> = {}) {
+  facets(query: Pick<LibraryQuery, "performer" | "performers" | "watched" | "subtitles" | "dubbing"> = {}) {
     const performers = this.performers();
     const { clause, values } = this.mediaQuery(query);
     const sources = this.sqlite.prepare(`SELECT m.source name,COUNT(*) count FROM media m

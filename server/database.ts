@@ -14,8 +14,24 @@ export type Performer = {
   id: string; name: string; aliases: string[]; imageUrl?: string; externalRefs: Record<string, string>;
   /** Recording priority: -1 low, 0 normal, 1 high. Higher priorities start first and may preempt lower live recordings. */
   priority?: number;
+  /** The group (folder) this performer belongs to, if any. */
+  groupId?: string;
   createdAt: string; updatedAt: string;
 };
+
+/**
+ * A named folder that groups performers. Its settings sit between the global settings and the
+ * per-source overrides: source > group > global. Empty / null values inherit from the global setting.
+ */
+export type PerformerGroup = {
+  id: string; name: string;
+  recordingPreset: PresetChoice; recordingPresetHd: PresetChoice;
+  /** null = use the global limit; 0 = explicitly no limit for this group. */
+  segmentMaxMinutes: number | null; segmentMaxMegabytes: number | null;
+  performerIds: string[];
+  createdAt: string; updatedAt: string;
+};
+export type PerformerGroupInput = Partial<Pick<PerformerGroup, "name" | "recordingPreset" | "recordingPresetHd" | "segmentMaxMinutes" | "segmentMaxMegabytes">>;
 
 export const PERFORMER_PRIORITIES = { low: -1, normal: 0, high: 1 } as const;
 
@@ -61,6 +77,11 @@ export type LiveCamFavorite = {
 export type LiveCamFavoriteInput = Pick<LiveCamFavorite, "camId" | "username" | "pageUrl"> & Partial<Pick<LiveCamFavorite, "title" | "thumbnailUrl">>;
 export type LiveCamFavoriteChange = { providerId: string; cam: LiveCamFavoriteInput; favorite: boolean; revision: string; state: "pending" | "sent" | "local" | "failed"; error?: string };
 
+/** A group segment limit: null inherits the global value, otherwise an integer between 0 and max. */
+function limitValue(value: number | null, max: number): number | null {
+  return value === null || !Number.isFinite(value) ? null : Math.min(max, Math.max(0, Math.trunc(value)));
+}
+
 export class Database {
   readonly sqlite: DatabaseSync;
 
@@ -84,6 +105,13 @@ export class Database {
         image_url TEXT, external_refs_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
       );
       CREATE UNIQUE INDEX IF NOT EXISTS performers_name_unique ON performers(name COLLATE NOCASE);
+      CREATE TABLE IF NOT EXISTS performer_groups (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE,
+        recording_preset TEXT NOT NULL DEFAULT '', recording_preset_hd TEXT NOT NULL DEFAULT '',
+        segment_max_minutes INTEGER, segment_max_megabytes INTEGER,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS performer_groups_name_unique ON performer_groups(name COLLATE NOCASE);
       CREATE TABLE IF NOT EXISTS performer_identities (
         performer_id TEXT NOT NULL REFERENCES performers(id) ON DELETE CASCADE,
         plugin_id TEXT NOT NULL, external_id TEXT NOT NULL,
@@ -140,6 +168,8 @@ export class Database {
     `);
     const performerColumns = new Set((this.sqlite.prepare("PRAGMA table_info(performers)").all() as Array<{ name: string }>).map((column) => column.name));
     if (!performerColumns.has("priority")) this.sqlite.exec("ALTER TABLE performers ADD COLUMN priority INTEGER NOT NULL DEFAULT 0");
+    if (!performerColumns.has("group_id")) this.sqlite.exec("ALTER TABLE performers ADD COLUMN group_id TEXT REFERENCES performer_groups(id) ON DELETE SET NULL");
+    this.sqlite.exec("CREATE INDEX IF NOT EXISTS performers_group_idx ON performers(group_id)");
     const sourceColumns = new Set((this.sqlite.prepare("PRAGMA table_info(sources)").all() as Array<{ name: string }>).map((column) => column.name));
     if (!sourceColumns.has("profile_key")) this.sqlite.exec("ALTER TABLE sources ADD COLUMN profile_key TEXT");
     for (const source of this.sqlite.prepare("SELECT id,profile_url FROM sources WHERE profile_key IS NULL").all() as Array<{ id: string; profile_url: string }>) {
@@ -398,6 +428,80 @@ export class Database {
       .map((row) => Number(row.priority) || 0);
   }
 
+  listGroups(): PerformerGroup[] {
+    const members = new Map<string, string[]>();
+    for (const row of this.sqlite.prepare("SELECT id,group_id FROM performers WHERE group_id IS NOT NULL ORDER BY name").all() as Array<{ id: string; group_id: string }>) {
+      members.set(row.group_id, [...(members.get(row.group_id) ?? []), row.id]);
+    }
+    return (this.sqlite.prepare("SELECT * FROM performer_groups ORDER BY name").all() as any[]).map((row) => this.mapGroup(row, members.get(row.id) ?? []));
+  }
+
+  getGroup(groupId: string): PerformerGroup | undefined {
+    return this.listGroups().find((group) => group.id === groupId);
+  }
+
+  getGroupByName(name: string): PerformerGroup | undefined {
+    const row = this.sqlite.prepare("SELECT id FROM performer_groups WHERE name=? COLLATE NOCASE").get(name.trim()) as { id: string } | undefined;
+    return row ? this.getGroup(row.id) : undefined;
+  }
+
+  createGroup(values: PerformerGroupInput & { name: string }): PerformerGroup {
+    const name = values.name.trim();
+    if (!name) throw Object.assign(new Error("A group needs a name"), { statusCode: 400 });
+    if (this.getGroupByName(name)) throw Object.assign(new Error("A group with this name already exists"), { statusCode: 409 });
+    const groupId = id("group"); const stamp = now();
+    this.sqlite.prepare("INSERT INTO performer_groups(id,name,created_at,updated_at) VALUES(?,?,?,?)").run(groupId, name, stamp, stamp);
+    return this.updateGroup(groupId, values)!;
+  }
+
+  updateGroup(groupId: string, values: PerformerGroupInput): PerformerGroup | undefined {
+    const group = this.getGroup(groupId); if (!group) return undefined;
+    if (values.name !== undefined) {
+      const name = values.name.trim();
+      if (!name) throw Object.assign(new Error("A group needs a name"), { statusCode: 400 });
+      const same = this.getGroupByName(name);
+      if (same && same.id !== groupId) throw Object.assign(new Error("A group with this name already exists"), { statusCode: 409 });
+      this.sqlite.prepare("UPDATE performer_groups SET name=? WHERE id=?").run(name, groupId);
+    }
+    if (values.recordingPreset !== undefined) this.sqlite.prepare("UPDATE performer_groups SET recording_preset=? WHERE id=?").run(presetChoice(values.recordingPreset), groupId);
+    if (values.recordingPresetHd !== undefined) this.sqlite.prepare("UPDATE performer_groups SET recording_preset_hd=? WHERE id=?").run(presetChoice(values.recordingPresetHd), groupId);
+    if (values.segmentMaxMinutes !== undefined) this.sqlite.prepare("UPDATE performer_groups SET segment_max_minutes=? WHERE id=?").run(limitValue(values.segmentMaxMinutes, 1440), groupId);
+    if (values.segmentMaxMegabytes !== undefined) this.sqlite.prepare("UPDATE performer_groups SET segment_max_megabytes=? WHERE id=?").run(limitValue(values.segmentMaxMegabytes, 1_048_576), groupId);
+    this.sqlite.prepare("UPDATE performer_groups SET updated_at=? WHERE id=?").run(now(), groupId);
+    return this.getGroup(groupId);
+  }
+
+  /** Deleting a group only ungroups its performers; their files and sources are untouched. */
+  deleteGroup(groupId: string): boolean {
+    return this.sqlite.prepare("DELETE FROM performer_groups WHERE id=?").run(groupId).changes > 0;
+  }
+
+  /** Put a performer in a group, or take it out with null. A performer belongs to at most one group. */
+  setPerformerGroup(performerId: string, groupId: string | null): Performer | undefined {
+    if (!this.getPerformer(performerId)) return undefined;
+    if (groupId !== null && !this.getGroup(groupId)) throw Object.assign(new Error("Group not found"), { statusCode: 404 });
+    this.sqlite.prepare("UPDATE performers SET group_id=?,updated_at=? WHERE id=?").run(groupId, now(), performerId);
+    return this.getPerformer(performerId);
+  }
+
+  /** The group of the performer an item belongs to. */
+  groupOfPerformer(performerId: string): PerformerGroup | undefined {
+    const row = this.sqlite.prepare("SELECT group_id FROM performers WHERE id=?").get(performerId) as { group_id: string | null } | undefined;
+    return row?.group_id ? this.getGroup(row.group_id) : undefined;
+  }
+
+  /** Library folder names (performer names) of a group's members. */
+  groupPerformerNames(groupId: string): string[] {
+    return (this.sqlite.prepare("SELECT name FROM performers WHERE group_id=? ORDER BY name").all(groupId) as Array<{ name: string }>).map((row) => row.name);
+  }
+
+  private mapGroup(row: any, performerIds: string[]): PerformerGroup {
+    const limit = (value: unknown) => value === null || value === undefined ? null : Number(value);
+    return { id: row.id, name: row.name, recordingPreset: presetChoice(row.recording_preset), recordingPresetHd: presetChoice(row.recording_preset_hd),
+      segmentMaxMinutes: limit(row.segment_max_minutes), segmentMaxMegabytes: limit(row.segment_max_megabytes), performerIds,
+      createdAt: row.created_at, updatedAt: row.updated_at };
+  }
+
   deletePerformer(performerId: string): boolean {
     return this.sqlite.prepare("DELETE FROM performers WHERE id=?").run(performerId).changes > 0;
   }
@@ -443,6 +547,7 @@ export class Database {
       this.sqlite.prepare("UPDATE performer_redirects SET performer_id=? WHERE performer_id=?").run(targetId, fromId);
       this.sqlite.prepare("INSERT INTO performer_redirects(name,performer_id) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET performer_id=excluded.performer_id").run(from.name, targetId);
       if (safeSegment(from.name) !== from.name && !this.getPerformerByName(safeSegment(from.name))) this.sqlite.prepare("INSERT INTO performer_redirects(name,performer_id) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET performer_id=excluded.performer_id").run(safeSegment(from.name), targetId);
+      this.sqlite.prepare("UPDATE performers SET group_id=(SELECT group_id FROM performers WHERE id=?) WHERE id=? AND group_id IS NULL").run(fromId, targetId);
       this.sqlite.prepare("DELETE FROM performers WHERE id=?").run(fromId);
       this.sqlite.exec("COMMIT");
       return { performer: this.getPerformer(targetId)!, previousName: from.name };
@@ -474,7 +579,7 @@ export class Database {
 
   private mapPerformer(row: any): Performer {
     return { id: row.id, name: row.name, aliases: asJson(row.aliases_json, []), imageUrl: row.image_url ?? undefined,
-      externalRefs: asJson(row.external_refs_json, {}), priority: Number(row.priority ?? 0) || 0, createdAt: row.created_at, updatedAt: row.updated_at };
+      externalRefs: asJson(row.external_refs_json, {}), priority: Number(row.priority ?? 0) || 0, groupId: row.group_id ?? undefined, createdAt: row.created_at, updatedAt: row.updated_at };
   }
 
   addSource(performerId: string, pluginId: string, candidate: SourceCandidate): Source {

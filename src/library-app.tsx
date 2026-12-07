@@ -1,7 +1,7 @@
 import { firstMediaDate, validMediaDate } from "../packages/media-date";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Aperture, AudioLines, BarChart3, Captions, ChevronLeft, ChevronRight, Clock3, Eye, Film, FolderSearch2, HardDrive, Heart, History, Image as ImageIcon,
+  Aperture, AudioLines, BarChart3, Captions, ChevronLeft, ChevronRight, Clock3, Eye, Film, FolderOpen, FolderSearch2, HardDrive, Heart, History, Image as ImageIcon,
   Library as LibraryIcon, ListChecks, LoaderCircle, Play, Search, SlidersHorizontal, Sparkles,
   Radio, Square, CheckSquare, Trash2, UserRound, Users, X,
 } from "lucide-react";
@@ -12,6 +12,7 @@ import { playbackAutoStart, playbackLocationState, type EasyXLocationState } fro
 import { LiveCamPage, LiveCamViewer, liveCamListUrl, liveCamPresetFromSearch, liveCamUrl, type LiveCam } from "./LiveCamPage";
 import { AppChrome } from "./AppChrome";
 import "./library.css";
+import "./performer-groups.css";
 
 type Media = {
   id: string; relativePath: string; kind: "video" | "image"; title: string; performer: string; source: string;
@@ -28,7 +29,8 @@ type Scan = { running: boolean; indexed: number; lastScanAt: string; error: stri
 type LibraryResult = { items: Media[]; total: number; page: number; pageSize: number; pages: number };
 type Performer = { name: string; count: number; videos: number; images: number; coverId?: string; coverUrl?: string };
 type Facets = { subtitleLanguages?: string[]; dubbingLanguages?: string[]; performers: Performer[]; sources: Array<{ name: string; count: number }> };
-type LibraryPreset = { query?: string; subtitles?: string; dubbing?: string; performer?: string; source?: string; kind?: "video" | "image" | ""; watched?: "unseen" | "progress" | "unfinished" | "completed" | ""; sort?: string; page?: number };
+type LibraryGroup = { id: string; name: string; performers: string[]; count: number; videos: number; images: number; coverUrl: string };
+type LibraryPreset = { query?: string; subtitles?: string; dubbing?: string; performer?: string; group?: string; source?: string; kind?: "video" | "image" | ""; watched?: "unseen" | "progress" | "unfinished" | "completed" | ""; sort?: string; page?: number };
 type Page = "home" | "live-cam" | "library" | "performers" | "favorites" | "history" | "statistics";
 type OpenMedia = (media: Media, context?: PlaybackContext) => void;
 type DeletionResult = { deleted: Array<{ id: string; bytes: number; downloaderTracked: boolean }>; failed: Array<{ id: string; error: string }> };
@@ -66,7 +68,7 @@ function presetFromSearch(search: string): LibraryPreset {
   const params = new URLSearchParams(search); const kind = params.get("kind") ?? ""; const watched = params.get("watched") ?? "";
   const page = Math.max(1, Number(params.get("page") ?? 1) || 1);
   return {
-    query: params.get("q") ?? "", performer: params.get("performer") ?? "", source: params.get("source") ?? "",
+    query: params.get("q") ?? "", performer: params.get("performer") ?? "", group: params.get("group") ?? "", source: params.get("source") ?? "",
     kind: (["video", "image"].includes(kind) ? kind : "") as LibraryPreset["kind"],
     watched: (["unseen", "progress", "unfinished", "completed"].includes(watched) ? watched : "") as LibraryPreset["watched"],
     subtitles: params.get("subtitles")?.toLowerCase() ?? "", dubbing: params.get("dubbing")?.toLowerCase() ?? "",
@@ -76,7 +78,7 @@ function presetFromSearch(search: string): LibraryPreset {
 function pageUrl(page: Page, preset: LibraryPreset = {}) {
   const params = new URLSearchParams();
   if (preset.query) params.set("q", preset.query); if (preset.kind) params.set("kind", preset.kind);
-  if (preset.performer) params.set("performer", preset.performer); if (preset.source) params.set("source", preset.source);
+  if (preset.performer) params.set("performer", preset.performer); if (preset.group) params.set("group", preset.group); if (preset.source) params.set("source", preset.source);
   if (preset.watched) params.set("watched", preset.watched); if (preset.sort) params.set("sort", preset.sort);
   if (preset.subtitles) params.set("subtitles", preset.subtitles); if (preset.dubbing) params.set("dubbing", preset.dubbing);
   if ((preset.page ?? 1) > 1) params.set("page", String(preset.page));
@@ -335,6 +337,7 @@ function Library({ preset = {}, favoriteOnly = false, historyOnly = false, open,
   const [query, setQuery] = useState(preset.query ?? "");
   const [kind, setKind] = useState(preset.kind ?? "");
   const [performer, setPerformer] = useState(preset.performer ?? "");
+  const [group, setGroup] = useState(preset.group ?? ""); const groups = useLibraryGroups();
   const [source, setSource] = useState(preset.source ?? "");
   const [watched, setWatched] = useState(preset.watched ?? "");
   const [subtitles, setSubtitles] = useState(preset.subtitles ?? "");
@@ -346,10 +349,10 @@ function Library({ preset = {}, favoriteOnly = false, historyOnly = false, open,
   const [page, setPage] = useState(preset.page ?? 1); const [loading, setLoading] = useState(true);
   const [selectionMode, setSelectionMode] = useState(false); const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set()); const [deleting, setDeleting] = useState(false);
   const playlistQuery = useMemo(() => new URLSearchParams({
-    q: query, kind, performer, source, watched, subtitles, dubbing, sort, favorite: favoriteOnly ? "true" : "", history: historyOnly ? "true" : "",
-  }).toString(), [query, kind, performer, source, watched, subtitles, dubbing, sort, favoriteOnly, historyOnly]);
+    q: query, kind, performer, group, source, watched, subtitles, dubbing, sort, favorite: favoriteOnly ? "true" : "", history: historyOnly ? "true" : "",
+  }).toString(), [query, kind, performer, group, source, watched, subtitles, dubbing, sort, favoriteOnly, historyOnly]);
   const params = `${playlistQuery}&page=${page}&pageSize=48`;
-  const facetParams = useMemo(() => new URLSearchParams({ performer, watched, subtitles, dubbing }).toString(), [performer, watched, subtitles, dubbing]);
+  const facetParams = useMemo(() => new URLSearchParams({ performer, group, watched, subtitles, dubbing }).toString(), [performer, group, watched, subtitles, dubbing]);
   useEffect(() => {
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
@@ -365,11 +368,11 @@ function Library({ preset = {}, favoriteOnly = false, historyOnly = false, open,
     return () => { window.clearTimeout(timer); controller.abort(); };
   }, [facetParams]);
   useEffect(() => {
-    setQuery(preset.query ?? ""); setKind(preset.kind ?? ""); setPerformer(preset.performer ?? ""); setSource(preset.source ?? "");
+    setQuery(preset.query ?? ""); setKind(preset.kind ?? ""); setPerformer(preset.performer ?? ""); setGroup(preset.group ?? ""); setSource(preset.source ?? "");
     setSubtitles(preset.kind === "image" ? "" : preset.subtitles ?? ""); setDubbing(preset.kind === "image" ? "" : preset.dubbing ?? "");
     setWatched(preset.watched ?? ""); setSort(preset.sort || (historyOnly ? "history" : "recent")); setPage(preset.page ?? 1);
-  }, [preset.query, preset.kind, preset.performer, preset.source, preset.watched, preset.subtitles, preset.dubbing, preset.sort, preset.page, historyOnly]);
-  useEffect(() => { route({ query, kind, performer, source, watched, subtitles, dubbing, sort, page }); }, [query, kind, performer, source, watched, subtitles, dubbing, sort, page]);
+  }, [preset.query, preset.kind, preset.performer, preset.group, preset.source, preset.watched, preset.subtitles, preset.dubbing, preset.sort, preset.page, historyOnly]);
+  useEffect(() => { route({ query, kind, performer, group, source, watched, subtitles, dubbing, sort, page }); }, [query, kind, performer, group, source, watched, subtitles, dubbing, sort, page]);
   useEffect(() => {
     const controller = new AbortController();
     const timer = setTimeout(async () => {
@@ -386,9 +389,9 @@ function Library({ preset = {}, favoriteOnly = false, historyOnly = false, open,
     return () => { clearTimeout(timer); controller.abort(); };
   }, [params]);
   useEffect(() => { setSelectionMode(false); setSelectedIds(new Set()); }, [params]);
-  const title = favoriteOnly ? "Favorite media" : historyOnly ? "Watch history" : performer || "Media library";
+  const title = favoriteOnly ? "Favorite media" : historyOnly ? "Watch history" : performer || groups.find((item) => item.id === group)?.name || "Media library";
   const resetPage = <T,>(setter: (value: T) => void, value: T) => { setter(value); setPage(1); };
-  const clearFilters = () => { setQuery(""); setKind(""); setPerformer(""); setSource(""); setWatched(""); setSubtitles(""); setDubbing(""); setSort(historyOnly ? "history" : "recent"); setPage(1); };
+  const clearFilters = () => { setQuery(""); setKind(""); setPerformer(""); setGroup(""); setSource(""); setWatched(""); setSubtitles(""); setDubbing(""); setSort(historyOnly ? "history" : "recent"); setPage(1); };
   const toggleSelected = (id: string) => setSelectedIds((current) => { const next = new Set(current); if (next.has(id)) next.delete(id); else next.add(id); return next; });
   const selectPage = () => setSelectedIds((current) => result?.items.every((item) => current.has(item.id)) ? new Set() : new Set(result?.items.map((item) => item.id) ?? []));
   const cancelSelection = () => { setSelectionMode(false); setSelectedIds(new Set()); };
@@ -423,6 +426,7 @@ function Library({ preset = {}, favoriteOnly = false, historyOnly = false, open,
       <div className="filter-buttons"><button className={!kind ? "active" : ""} onClick={() => resetPage(setKind, "")}>All</button><button className={kind === "video" ? "active" : ""} onClick={() => resetPage(setKind, "video")}><Film/>Videos</button><button className={kind === "image" ? "active" : ""} onClick={() => { resetPage(setKind, "image"); setSubtitles(""); setDubbing(""); }}><ImageIcon/>Photos</button></div>
       <label className="sort"><SlidersHorizontal/><select aria-label="Sort media" value={sort} onChange={(event) => resetPage(setSort, event.target.value)}><option value="recent">Recently added</option><option value="oldest">Oldest first</option><option value="history">Last viewed</option><option value="title">Title A–Z</option><option value="largest">Largest files</option><option value="most-viewed">Most viewed</option></select></label>
       <div className="advanced-filters">
+        {groups.length > 0 && <label><FolderOpen/><select aria-label="Filter by group" value={group} onChange={(event) => resetPage(setGroup, event.target.value)}><option value="">All groups</option>{groups.map((item) => <option value={item.id} key={item.id}>{item.name} ({item.count})</option>)}</select></label>}
         <label><UserRound/><select aria-label="Filter by performer" value={performer} onChange={(event) => resetPage(setPerformer, event.target.value)}><option value="">All performers</option>{facets.performers.map((item) => <option value={item.name} key={item.name}>{item.name} ({item.count})</option>)}</select></label>
         <label><HardDrive/><select aria-label="Filter by source" value={source} onChange={(event) => resetPage(setSource, event.target.value)}><option value="">All sources</option>{source && !facets.sources.some((item) => item.name === source) && <option value={source}>{source} (0)</option>}{facets.sources.map((item) => <option value={item.name} key={item.name}>{item.name} ({item.count})</option>)}</select></label>
         <label><Play/><select aria-label="Filter by watch state" value={watched} onChange={(event) => resetPage(setWatched, event.target.value as Exclude<LibraryPreset["watched"], undefined>)}><option value="">Any watch state</option><option value="unseen">Never opened</option><option value="progress">In progress</option><option value="unfinished">Not completed</option><option value="completed">Completed</option></select></label>
@@ -436,9 +440,17 @@ function Library({ preset = {}, favoriteOnly = false, historyOnly = false, open,
   </section>;
 }
 
+/** Groups of performers (managed under Collect > Performers) with their library totals. */
+function useLibraryGroups() {
+  const [groups, setGroups] = useState<LibraryGroup[]>([]);
+  useEffect(() => { let active = true; void api<LibraryGroup[]>("/api/library-groups").then((next) => { if (active) setGroups(next); }).catch(() => {}); return () => { active = false; }; }, []);
+  return groups;
+}
+
 function Performers({ performers, go, query, route }: { performers: Performer[]; go: (page: Page, preset?: LibraryPreset) => void; query: string; route: (query: string) => void }) {
+  const groups = useLibraryGroups().filter((group) => group.performers.length);
   const filtered = performers.filter((item) => item.name.toLowerCase().includes(query.toLowerCase()));
-  return <section className="performers-page"><div className="library-intro"><div><p>PEOPLE</p><h2>Performers</h2><span>Folders and metadata discovered in your library</span></div><label className="performer-search"><Search/><input value={query} onChange={(event) => route(event.target.value)} placeholder="Find a performer…"/></label></div><div className="performer-grid">{filtered.map((performer) => { const href = pageUrl("library", { performer: performer.name }); return <a href={href} key={performer.name} className="performer-card" onClick={(event) => internalLink(event, () => go("library", { performer: performer.name }))}><span className="performer-avatar"><UserRound/>{performer.coverUrl && <LazyImage src={performer.coverUrl} alt="" onError={(event) => { event.currentTarget.hidden = true; }}/>}</span><div><h3>{performer.name}</h3><p>{performer.count} media files</p><small><Film/>{performer.videos}<ImageIcon/>{performer.images}</small></div></a>; })}</div></section>;
+  return <section className="performers-page"><div className="library-intro"><div><p>PEOPLE</p><h2>Performers</h2><span>Folders and metadata discovered in your library</span></div><label className="performer-search"><Search/><input value={query} onChange={(event) => route(event.target.value)} placeholder="Find a performer…"/></label></div>{groups.length > 0 && <div className="group-sections"><section className="group-section"><h3><FolderOpen/>Groups</h3><div className="performer-grid">{groups.map((group) => { const href = pageUrl("library", { group: group.id }); return <a href={href} key={group.id} className="performer-card" onClick={(event) => internalLink(event, () => go("library", { group: group.id }))}><span className="performer-avatar"><FolderOpen/>{group.coverUrl && <LazyImage src={group.coverUrl} alt="" onError={(event) => { event.currentTarget.hidden = true; }}/>}</span><div><h3>{group.name}</h3><p>{group.performers.length} performer{group.performers.length === 1 ? "" : "s"} · {group.count} media files</p><small><Film/>{group.videos}<ImageIcon/>{group.images}</small></div></a>; })}</div></section></div>}<div className="performer-grid">{filtered.map((performer) => { const href = pageUrl("library", { performer: performer.name }); return <a href={href} key={performer.name} className="performer-card" onClick={(event) => internalLink(event, () => go("library", { performer: performer.name }))}><span className="performer-avatar"><UserRound/>{performer.coverUrl && <LazyImage src={performer.coverUrl} alt="" onError={(event) => { event.currentTarget.hidden = true; }}/>}</span><div><h3>{performer.name}</h3><p>{performer.count} media files</p><small><Film/>{performer.videos}<ImageIcon/>{performer.images}</small></div></a>; })}</div></section>;
 }
 
 function LazyImage({ src, className, alt, onLoad, onError }: { src: string; className?: string; alt: string; onLoad?: () => void; onError?: React.ReactEventHandler<HTMLImageElement> }) {

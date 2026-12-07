@@ -58,14 +58,29 @@ export function presetChoice(value: unknown): PresetChoice {
   return recordingPresets.some((preset) => preset.id === value) ? value as RecordingPreset : "";
 }
 
+export type PresetOverride = { recordingPreset?: PresetChoice; recordingPresetHd?: PresetChoice };
+/** Group-level segment limits; null = inherit the global setting, 0 = explicitly no limit. */
+export type SegmentOverride = { segmentMaxMinutes?: number | null; segmentMaxMegabytes?: number | null };
+
 /**
- * The preset for a recording of the given height. The performer's own choice wins over the
- * global one, and recordings of 1080p and above may use a separate preset.
+ * The preset for a recording of the given height. Overrides are listed from the most specific
+ * (the performer's source) to the least specific (its group): the first one that sets a value wins
+ * over the global setting. Recordings of 1080p and above may use a separate preset.
  */
-export function presetForHeight(settings: Pick<OutputSettings, "recordingPreset" | "recordingPresetHd">, height: number | undefined, override?: { recordingPreset?: PresetChoice; recordingPresetHd?: PresetChoice }): RecordingPreset {
-  const standard = override?.recordingPreset || settings.recordingPreset;
-  const high = override?.recordingPresetHd || override?.recordingPreset || settings.recordingPresetHd || standard;
-  return height !== undefined && height >= highResolutionHeight ? high : standard;
+export function presetForHeight(settings: Pick<OutputSettings, "recordingPreset" | "recordingPresetHd">, height: number | undefined, ...overrides: Array<PresetOverride | undefined>): RecordingPreset {
+  const levels = overrides.filter((level): level is PresetOverride => !!level);
+  const standard = levels.find((level) => level.recordingPreset)?.recordingPreset || settings.recordingPreset;
+  if (height === undefined || height < highResolutionHeight) return standard;
+  for (const level of levels) { const choice = level.recordingPresetHd || level.recordingPreset; if (choice) return choice; }
+  return settings.recordingPresetHd || standard;
+}
+
+/** Segment limits for a recording: the group's own value (including an explicit 0) wins over the global one. */
+export function segmentLimits(settings: Pick<OutputSettings, "segmentMaxMinutes" | "segmentMaxMegabytes">, group?: SegmentOverride) {
+  return {
+    segmentMaxMinutes: group?.segmentMaxMinutes ?? settings.segmentMaxMinutes,
+    segmentMaxMegabytes: group?.segmentMaxMegabytes ?? settings.segmentMaxMegabytes,
+  };
 }
 
 export function renderOutputPath(settings: OutputSettings, values: OutputValues, extension: string): string {

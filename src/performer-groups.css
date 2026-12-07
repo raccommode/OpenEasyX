@@ -1,0 +1,19 @@
+.groups-panel { margin: 0 0 18px; }
+.group-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; margin-top: 12px; }
+.group-card { border: 1px solid var(--line, rgba(255, 255, 255, .12)); border-radius: 10px; padding: 12px; display: grid; gap: 10px; align-content: start; }
+.group-card-head { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
+.group-card-head h4 { display: flex; align-items: center; gap: 6px; margin: 0; }
+.group-card-head small { opacity: .7; }
+.group-card-actions { display: flex; gap: 4px; }
+.group-members { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.group-members .source-chip button { background: none; border: 0; color: inherit; cursor: pointer; padding: 0 0 0 4px; display: inline-flex; }
+.group-add { display: flex; gap: 6px; }
+.group-add select { flex: 1; min-width: 0; }
+.group-settings { display: grid; gap: 10px; margin-top: 10px; }
+.group-settings label { display: grid; gap: 4px; }
+.group-overrides { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+.group-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.group-badge { display: inline-flex; align-items: center; gap: 4px; font-size: .75rem; opacity: .8; }
+.group-sections { display: grid; gap: 22px; margin-bottom: 22px; }
+.group-section h3 { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; }
+.group-section h3 small { opacity: .65; font-weight: 400; }

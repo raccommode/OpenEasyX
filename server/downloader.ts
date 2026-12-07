@@ -13,7 +13,7 @@ import type { PluginManager } from "./plugin-manager.js";
 import type { LogWriter } from "./log-store.js";
 import { filenameFromUrl, safeSegment } from "./utils.js";
 import { downloadOutputPath, recordingEncodingArgs, recordingSyncArgs } from "./output-settings.js";
-import { outputSettings, presetForHeight } from "../packages/output-settings.js";
+import { outputSettings, presetForHeight, segmentLimits } from "../packages/output-settings.js";
 import { canMatchVideoExcerpt, fingerprintVideo, verifyVideoContainment, videoFileStamp, type VideoFingerprint } from "./video-matching.js";
 import type { Source } from "./database.js";
 
@@ -174,7 +174,7 @@ export class DownloadQueue {
     const item = this.requiredItem(itemId); if (item.storagePath) return item.storagePath;
     const performer = this.db.getPerformer(item.performerId); const source = this.db.getSource(item.sourceId);
     const fallback = `${item.externalId}.${item.mediaType === "image" ? "jpg" : item.mediaType === "video" ? "mp4" : "bin"}`;
-    return downloadOutputPath(this.db.getSettings(), item, performer?.name ?? "Unknown", source?.domain ?? "unknown", item.filename ?? fallback);
+    return downloadOutputPath(this.db.getSettings(), item, performer?.name ?? "Unknown", source?.domain ?? "unknown", item.filename ?? fallback, source, performer && this.db.groupOfPerformer(performer.id));
   }
 
   private requiredItem(itemId: string) {
@@ -286,6 +286,8 @@ export class DownloadQueue {
       const performer = this.db.getPerformer(item.performerId); const source = this.db.getSource(item.sourceId);
       if (!performer || !source) throw new Error("The performer or source no longer exists");
       const settings = outputSettings(this.db.getSettings());
+      // Resolution order: source > group > global.
+      const group = this.db.groupOfPerformer(performer.id);
       const resolutionController = new AbortController(); control.abort = resolutionController;
       const config = recordingConfig(this.db.getPluginState(item.pluginId).config, source, item.metadata.live === true ? item.metadata.recordingMaxHeight : undefined);
       const request = await plugin.resolveDownload(this.plugins.context(item.pluginId, resolutionController.signal, config), {
@@ -299,14 +301,14 @@ export class DownloadQueue {
       const requestedFilename = safeSegment(request.filename ?? item.filename ?? filenameFromUrl(requestUrl, fallback), fallback);
       const captureInMatroska = request.kind === "command" && request.liveCaptureContainer === "matroska";
       const filename = captureInMatroska ? path.parse(requestedFilename).name + ".mp4" : requestedFilename;
-      const destination = path.join(this.mediaRoot, downloadOutputPath(settings, item, performer.name, source.domain, filename));
+      const destination = path.join(this.mediaRoot, downloadOutputPath(settings, item, performer.name, source.domain, filename, source, group));
       this.prepareOutputDirectory(path.dirname(destination));
       temporaryDirectory = path.join(this.downloadsRoot, safeSegment(item.id, "download"));
       fs.rmSync(temporaryDirectory, { recursive: true, force: true });
       fs.mkdirSync(temporaryDirectory, { recursive: true, mode: 0o700 });
       temporary = path.join(temporaryDirectory, filename);
       let checksum: string;
-      let livePreset = presetForHeight(settings, undefined, source); let capturedPresetKnown = false;
+      let livePreset = presetForHeight(settings, undefined, source, group); let capturedPresetKnown = false;
       if (request.kind === "command") {
         const capturePath = captureInMatroska ? path.join(temporaryDirectory, LIVE_CAPTURE_NAME) : undefined;
         const commandPath = capturePath ?? temporary;
@@ -321,7 +323,7 @@ export class DownloadQueue {
         });
         let commandOutput = "", stalledBeforeMedia = false;
         control.recoverableCapture = Boolean(capturePath);
-        const splitTimer = item.metadata.live === true ? this.watchSegmentLimits(item, control, temporaryDirectory, settings) : undefined;
+        const splitTimer = item.metadata.live === true ? this.watchSegmentLimits(item, control, temporaryDirectory, segmentLimits(settings, group)) : undefined;
         try {
           commandOutput = await this.runCommandDownload(request.command, args, temporaryDirectory, item.expectedBytes, reportProgress, control, request.requireSuccessfulExit, capturePath ? (bytes) => {
             if (!bytes) {
@@ -345,7 +347,7 @@ export class DownloadQueue {
           temporary = captured;
           control.action = undefined; control.encoding = true;
           if (control.escalation) clearTimeout(control.escalation);
-          livePreset = presetForHeight(settings, await this.videoHeight(captured), source); capturedPresetKnown = true;
+          livePreset = presetForHeight(settings, await this.videoHeight(captured), source, group); capturedPresetKnown = true;
           if (livePreset === "source") {
             await this.runCommandDownload("ffmpeg", remuxRecordingArgs(["-i", captured], output), temporaryDirectory, undefined, () => {}, control, true);
             temporary = output;
@@ -372,7 +374,7 @@ export class DownloadQueue {
         checksum = hash.digest("hex");
       }
       if (["cancel", "delete"].includes(control.action ?? "")) throw new Error("Download cancelled");
-      if (item.mediaType === "video" && item.metadata.live === true && !capturedPresetKnown) livePreset = presetForHeight(settings, await this.videoHeight(temporary), source);
+      if (item.mediaType === "video" && item.metadata.live === true && !capturedPresetKnown) livePreset = presetForHeight(settings, await this.videoHeight(temporary), source, group);
       if (item.mediaType === "video" && item.metadata.live === true && livePreset !== "source") {
         const encoded = path.join(temporaryDirectory, "encoded.mp4");
         control.action = undefined; control.encoding = true;
@@ -531,7 +533,7 @@ export class DownloadQueue {
    * Saves a live recording and lets the next check start a new video once it reaches the
    * configured duration or size. The room stays eligible: this is "Stop and save", not cancel.
    */
-  private watchSegmentLimits(item: DownloadItem, control: ActiveDownload, directory: string, settings: ReturnType<typeof outputSettings>) {
+  private watchSegmentLimits(item: DownloadItem, control: ActiveDownload, directory: string, settings: ReturnType<typeof segmentLimits>) {
     const maxMs = settings.segmentMaxMinutes * 60_000; const maxBytes = settings.segmentMaxMegabytes * 1024 * 1024;
     if (!maxMs && !maxBytes) return undefined;
     const started = Date.now();
@@ -620,7 +622,7 @@ export class DownloadQueue {
         const fallback = `${item.externalId}.mp4`;
         const sourceFilename = safeSegment(item.filename ?? fallback, fallback);
         const filename = input.file && capturedFile(directory) === input.file ? path.parse(sourceFilename).name + ".mp4" : sourceFilename;
-        const destination = path.join(this.mediaRoot, downloadOutputPath(outputSettings(this.db.getSettings()), item, performer.name, source.domain, filename));
+        const destination = path.join(this.mediaRoot, downloadOutputPath(outputSettings(this.db.getSettings()), item, performer.name, source.domain, filename, source, this.db.groupOfPerformer(performer.id)));
         this.prepareOutputDirectory(path.dirname(destination));
         const canonicalDate = this.db.setCanonicalMediaDate(item.id, item.publishedAt);
         await this.applyMediaDate(output, item.mediaType, canonicalDate);
