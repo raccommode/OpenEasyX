@@ -14,7 +14,7 @@ import type { LogWriter } from "./log-store.js";
 import { filenameFromUrl, safeSegment } from "./utils.js";
 import { downloadOutputPath, recordingEncodingArgs, recordingSyncArgs } from "./output-settings.js";
 import { outputSettings, presetForHeight, segmentLimits } from "../packages/output-settings.js";
-import { canMatchVideoExcerpt, fingerprintVideo, verifyVideoContainment, videoFileStamp, type VideoFingerprint } from "./video-matching.js";
+import { MAX_CLIP_SECONDS, canMatchVideoExcerpt, fingerprintVideo, verifyVideoContainment, videoFileStamp, type VideoFingerprint } from "./video-matching.js";
 import type { Source } from "./database.js";
 
 /**
@@ -54,6 +54,7 @@ export class DownloadQueue {
   /** A stopped recording that is still finishing gets a second SIGINT (ffmpeg then exits at once). */
   static stopRepeatAfterMs = 45_000;
   private active = new Map<string, ActiveDownload>();
+  private comparingVideo = false;
   private finalizers = new Map<string, Promise<void>>();
   private timer?: NodeJS.Timeout;
   private stopped = false;
@@ -77,22 +78,12 @@ export class DownloadQueue {
     fs.mkdirSync(this.mediaRoot, { recursive: true });
     fs.mkdirSync(this.downloadsRoot, { recursive: true, mode: 0o700 });
     this.stopped = false;
-    const interrupted = this.db.interruptedLiveItems().filter((item) => recordedInput(this.stagingDirectory(item.id)));
-    if (!interrupted.length) { this.run(); return Promise.resolve(); }
-    return this.boot(interrupted);
-  }
-
-  private async boot(interrupted: DownloadItem[]) {
-    try { await this.recoverInterruptedRecordings(interrupted); }
-    catch (error) { this.writeLog?.("error", "download", "Interrupted recordings could not be recovered", { error: error instanceof Error ? error.message : String(error) }); }
-    if (!this.stopped) this.run();
-  }
-
-  private run() {
+    const recoveries = this.db.interruptedLiveItems().map((item) => this.recoverRecording(item));
     this.db.requeueInterruptedDownloads();
     this.timer = setInterval(() => void this.tick(), 1000);
     this.timer.unref();
     void this.tick();
+    return Promise.all(recoveries).then(() => {});
   }
 
   stop() {
@@ -159,7 +150,7 @@ export class DownloadQueue {
   cancel(itemId: string) { return this.interrupt(itemId, "cancel"); }
   delete(itemId: string) {
     const item = this.requiredItem(itemId);
-    if (["downloading", "paused"].includes(item.status) && this.active.has(itemId)) return this.interrupt(itemId, "delete");
+    if (["downloading", "paused", "stopping", "cancelling"].includes(item.status) && this.active.has(itemId)) return this.interrupt(itemId, "delete");
     let mediaDeletion: unknown;
     if (item.status === "completed") {
       if (!item.storagePath) throw Object.assign(new Error("Completed item has no stored media path"), { statusCode: 409 });
@@ -187,9 +178,14 @@ export class DownloadQueue {
     const item = this.requiredItem(itemId); const control = this.active.get(itemId);
     if (action === "stop" && (control?.encoding || control?.matching)) return item;
     if (!control) {
-      if (!["queued", "paused"].includes(item.status)) throw Object.assign(new Error(`Cannot ${action} an item with status '${item.status}'`), { statusCode: 409 });
+      if (!["queued", "paused", "downloading", "stopping", "cancelling"].includes(item.status)) throw Object.assign(new Error(`Cannot ${action} an item with status '${item.status}'`), { statusCode: 409 });
+      if (action === "stop" && item.metadata.live && item.status !== "cancelling") {
+        void this.recoverRecording(item);
+        return this.db.getItem(itemId);
+      }
       this.db.suppressLiveRecording(itemId);
-      return this.db.setItemStatus(itemId, action === "delete" ? "deleted" : "cancelled");
+      fs.rmSync(this.stagingDirectory(itemId), { recursive: true, force: true });
+      return this.db.setItemStatus(itemId, "cancelled");
     }
     // "Stop and save" keeps the room eligible: a performer who is still online is
     // recorded again (as a new video) on the next check. Cancel and delete suppress
@@ -225,9 +221,8 @@ export class DownloadQueue {
 
   private async tick() {
     const max = concurrentDownloads(this.db.getSettings().maxConcurrentDownloads);
-    // A recording that is being re-encoded no longer needs its download slot, so the next
-    // segment (or another performer) can record while the encoder works.
-    const busy = () => [...this.active.values()].filter((control) => !control.encoding).length;
+    // Only transfers occupy slots. Encoders and finalizers work on local files.
+    const busy = () => [...this.active.values()].filter((control) => !control.encoding && !control.matching).length;
     while (busy() < max) {
       const item = this.db.nextQueued();
       if (!item || this.active.has(item.id)) break;
@@ -237,7 +232,7 @@ export class DownloadQueue {
       this.writeLog?.("info", "download", "Download started", { itemId: item.id, pluginId: item.pluginId, title: item.title, mediaType: item.mediaType });
       void this.download(startedItem, control).finally(() => { if (control.escalation) clearTimeout(control.escalation); this.active.delete(item.id); });
     }
-    if (this.active.size >= max) this.preemptForPriority();
+    if (busy() >= max) this.preemptForPriority();
   }
 
   /**
@@ -251,7 +246,7 @@ export class DownloadQueue {
     const waiting = this.db.queuedLivePriorities();
     if (!waiting.length) return;
     for (const [itemId, control] of this.active) control.priority = this.db.itemPriority(itemId);
-    let freeing = [...this.active.values()].filter((control) => control.preempted || control.action).length;
+    let freeing = [...this.active.values()].filter((control) => !control.encoding && !control.matching && (control.preempted || control.action)).length;
     for (const priority of waiting) {
       if (freeing > 0) { freeing -= 1; continue; }
       const victim = [...this.active.entries()]
@@ -335,6 +330,9 @@ export class DownloadQueue {
             this.stopRecording(item.id);
           } : undefined);
         } catch (error) {
+          if (capturePath && !capturedFile(temporaryDirectory) && error instanceof Error && /HTTP (?:error )?403\b|Server returned 403\b/i.test(error.message)) {
+            throw new Error("The streaming provider denied the recording request (HTTP 403). No media was received. Check access to the room with the connected account.");
+          }
           if (stalledBeforeMedia && !capturedFile(temporaryDirectory)) throw new Error("Live capture timed out before any media was recorded");
           if (!capturePath || request.requireSuccessfulExit || control.action === "cancel" || control.action === "delete" || !capturedFile(temporaryDirectory)) throw error;
           this.writeLog?.("warn", "download", "Live extractor exited early; saving the recorded media", { itemId: item.id, error: error instanceof Error ? error.message : String(error) });
@@ -412,9 +410,14 @@ export class DownloadQueue {
         }
         control.encoding = false;
       }
-      await this.withFinalizeLock("output", async () => {
+      // Bytes are on disk. Release the transfer slot even while waiting for another
+      // file of this performer to finish deduplication and publication.
+      control.matching = true;
+      const checkExcerpt = item.mediaType === "video" && !this.finalizers.has(item.performerId);
+      await this.withFinalizeLock(item.performerId, async () => {
         if (["cancel", "delete"].includes(control.action ?? "")) throw new Error("Download cancelled");
-        const comparison = item.mediaType === "video" ? await this.checkVideoExcerpt(item, temporary, control) : undefined;
+        const compare = checkExcerpt && !this.comparingVideo && this.db.getSettings().checkVideoExcerpts !== false;
+        const comparison = compare ? await this.checkVideoExcerpt(item, temporary, control) : undefined;
         if (["cancel", "delete"].includes(control.action ?? "")) throw new Error("Download cancelled");
         if (comparison?.original) {
           // An excerpt must never replace the full video, even at higher resolution,
@@ -594,26 +597,35 @@ export class DownloadQueue {
    */
   private stagingDirectory(itemId: string) { return path.join(this.downloadsRoot, safeSegment(itemId, "download")); }
 
-  private async recoverInterruptedRecordings(items: DownloadItem[]) {
-    for (const item of items) {
-      if (this.stopped) return;
-      const directory = this.stagingDirectory(item.id);
-      const input = recordedInput(directory);
-      if (!input) continue;
+  private recoverRecording(item: DownloadItem): Promise<void> {
+    const directory = this.stagingDirectory(item.id);
+    const input = recordedInput(directory);
+    if (!input) {
+      this.db.setItemStatus(item.id, "cancelled", { error: "Recording ended before any media was saved" });
+      return Promise.resolve();
+    }
+    // Register all pending saves before starting new downloads. They own their
+    // staging directories, but do not occupy a capture slot.
+    const controller = new AbortController();
+    const control: ActiveDownload = { live: true, encoding: true, paused: false, abort: controller };
+    this.active.set(item.id, control);
+    this.db.setItemStatus(item.id, "stopping");
+    return this.withFinalizeLock("recovery", async () => {
       const output = path.join(directory, `recovered-${Date.now()}.mp4`);
       try {
+        controller.signal.throwIfAborted();
         if (input.parts) {
           const list = path.join(directory, "recovered-parts.txt");
           fs.writeFileSync(list, input.parts.map((part) => `file '${part.replaceAll("'", "'\\''")}'`).join("\n") + "\n");
-          await this.capture("ffmpeg", remuxRecordingArgs(["-f", "concat", "-safe", "0", "-i", list], output), 30 * 60_000);
+          await this.capture("ffmpeg", remuxRecordingArgs(["-f", "concat", "-safe", "0", "-i", list], output), 30 * 60_000, controller.signal);
         } else {
-          await this.capture("ffmpeg", remuxRecordingArgs(["-i", input.file!], output), 30 * 60_000);
+          await this.capture("ffmpeg", remuxRecordingArgs(["-i", input.file!], output), 30 * 60_000, controller.signal);
         }
         if (!fs.existsSync(output) || fs.statSync(output).size === 0) throw new Error("FFmpeg produced no video");
-        if (liveAudioSyncEnabled() && (await this.audioGaps(output).catch(() => ({ count: 0 }))).count) {
+        if (liveAudioSyncEnabled() && (await this.audioGaps(output, control).catch(() => ({ count: 0 }))).count) {
           const synced = path.join(directory, `recovered-synced-${Date.now()}.mp4`);
           try {
-            await this.capture("ffmpeg", recordingSyncArgs(output, synced), 30 * 60_000);
+            await this.capture("ffmpeg", recordingSyncArgs(output, synced), 30 * 60_000, controller.signal);
             if (fs.existsSync(synced) && fs.statSync(synced).size > 0) fs.renameSync(synced, output);
           } catch { fs.rmSync(synced, { force: true }); }
         }
@@ -627,6 +639,7 @@ export class DownloadQueue {
         const canonicalDate = this.db.setCanonicalMediaDate(item.id, item.publishedAt);
         await this.applyMediaDate(output, item.mediaType, canonicalDate);
         const checksum = await this.hashFile(output);
+        controller.signal.throwIfAborted();
         const finalPath = this.availableDestination(destination, item.id);
         fs.renameSync(output, finalPath);
         const storagePath = path.relative(this.mediaRoot, finalPath);
@@ -636,35 +649,56 @@ export class DownloadQueue {
         this.notifyCatalog(storagePath);
       } catch (error) {
         fs.rmSync(output, { force: true });
+        if (control.action === "cancel" || control.action === "delete") {
+          fs.rmSync(directory, { recursive: true, force: true });
+          if (control.action === "delete") this.db.deleteItem(item.id);
+          else this.db.setItemStatus(item.id, "cancelled");
+          return;
+        }
+        if (controller.signal.aborted) return; // Shutdown leaves the staging files for the next start.
         let kept = path.relative(this.mediaRoot, directory);
         try {
           const recovery = path.join(this.mediaRoot, ".recording-recovery", safeSegment(item.id, "recording"));
           fs.mkdirSync(path.dirname(recovery), { recursive: true });
-          fs.rmSync(recovery, { recursive: true, force: true });
-          fs.renameSync(directory, recovery); kept = path.relative(this.mediaRoot, recovery);
+          const target = this.availableDestination(recovery, item.id);
+          fs.renameSync(directory, target); kept = path.relative(this.mediaRoot, target);
         } catch { /* Leave it in staging. */ }
         const reason = error instanceof Error ? error.message : String(error);
         this.db.setItemStatus(item.id, "failed", { error: `Recording interrupted by a restart could not be joined (${reason}). The recorded data is kept at ${kept}.` });
         this.writeLog?.("error", "download", "Interrupted live recording could not be recovered", { itemId: item.id, kept, error: reason });
       }
-    }
+    }).finally(() => {
+      if (control.escalation) clearTimeout(control.escalation);
+      this.active.delete(item.id);
+    });
   }
 
   private async checkVideoExcerpt(item: DownloadItem, file: string, control: ActiveDownload) {
-    const controller = new AbortController(); control.abort = controller; control.matching = true;
-    const timer = setTimeout(() => controller.abort(), 120_000); timer.unref();
+    const controller = new AbortController(); control.abort = controller; this.comparingVideo = true;
+    const timer = setTimeout(() => controller.abort(), 10_000); timer.unref();
     let fingerprint: VideoFingerprint | undefined;
     try {
       this.writeLog?.("info", "download", "Checking video for an already stored full version", { itemId: item.id });
-      fingerprint = await fingerprintVideo(file, controller.signal);
-      if (!fingerprint || !canMatchVideoExcerpt(fingerprint)) return { fingerprint };
-      for (const original of this.db.completedVideos(item.performerId, item.id)) {
-        controller.signal.throwIfAborted();
-        const root = path.resolve(this.mediaRoot);
-        const originalFile = path.resolve(root, original.storagePath!);
-        if (!originalFile.startsWith(`${root}${path.sep}`)) continue;
+      fingerprint = await fingerprintVideo(file, controller.signal, MAX_CLIP_SECONDS);
+      if (!fingerprint) return undefined; // Longer recordings can still be indexed as originals later.
+      if (!canMatchVideoExcerpt(fingerprint)) return { fingerprint };
+      const root = path.resolve(this.mediaRoot);
+      const candidates = this.db.completedVideoPaths(item.performerId, item.id).flatMap((original) => {
+        const originalFile = path.resolve(root, original.storagePath);
+        if (!originalFile.startsWith(`${root}${path.sep}`)) return [];
         try {
           const stamp = videoFileStamp(originalFile);
+          return [{ original, originalFile, stamp, cached: original.cachedStamp === stamp }];
+        } catch { return []; }
+      });
+      // Search the existing index first. A cold library must not trigger dozens
+      // of full video decodes for each new download.
+      const indexedFirst = candidates.filter((candidate) => candidate.cached);
+      const cold = candidates.find((candidate) => !candidate.cached);
+      if (cold) indexedFirst.push(cold);
+      for (const { original, originalFile, stamp } of indexedFirst) {
+        controller.signal.throwIfAborted();
+        try {
           let full = this.db.getVideoFingerprint(original.id, stamp);
           if (full === undefined) {
             full = await fingerprintVideo(originalFile, controller.signal) ?? null;
@@ -688,7 +722,7 @@ export class DownloadQueue {
       this.writeLog?.("warn", "download", "Video comparison unavailable; keeping the downloaded video", { itemId: item.id, error: error instanceof Error ? error.message : String(error) });
       return fingerprint ? { fingerprint } : undefined;
     } finally {
-      clearTimeout(timer); control.matching = false;
+      clearTimeout(timer); this.comparingVideo = false;
       if (control.abort === controller) control.abort = undefined;
     }
   }
@@ -831,13 +865,13 @@ export class DownloadQueue {
     for (const itemId of [...new Set(itemIds)]) {
       const item = this.db.getItem(itemId);
       if (!item?.storagePath || item.status !== "completed") continue;
-      await this.withFinalizeLock("output", () => this.applyMediaDate(path.join(this.mediaRoot, item.storagePath!), item.mediaType, item.publishedAt));
+      await this.withFinalizeLock(item.performerId, () => this.applyMediaDate(path.join(this.mediaRoot, item.storagePath!), item.mediaType, item.publishedAt));
     }
   }
 
-  private capture(command: string, args: string[], timeoutMs = 120_000): Promise<{ stdout: Buffer; stderr: Buffer }> {
+  private capture(command: string, args: string[], timeoutMs = 120_000, signal?: AbortSignal): Promise<{ stdout: Buffer; stderr: Buffer }> {
     return new Promise((resolve, reject) => {
-      const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+      const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], signal });
       const stdout: Buffer[] = []; const stderr: Buffer[] = [];
       const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error(`${command} timed out`)); }, timeoutMs); timer.unref();
       child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk)); child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));

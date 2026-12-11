@@ -10,16 +10,33 @@ import chaturbate from "./index.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "easyx-retry-"));
 const ffmpeg = (...args) => execFileSync("ffmpeg", ["-v", "error", ...args], { cwd: root, encoding: "utf8" });
-const hashes = (input) => ffmpeg("-i", input, "-map", "0:v:0", "-map", "0:a:0", "-f", "streamhash", "-");
+const hashes = (...inputs) => ffmpeg(...inputs.flatMap((input) => ["-i", input]), "-map", "0:v:0", "-map", `${inputs.length - 1}:a:0`, "-f", "streamhash", "-");
 const failures = new Map([["sample1.ts", 0], ["sample3.ts", 0]]);
+// A segment may open successfully and then lose its connection halfway through.
+const interrupted = new Map([["sample0.ts", 0], ["sample2.ts", 0]]);
+const resumed = new Set();
 const server = http.createServer((request, response) => {
   const name = request.url.slice(1);
   response.setHeader("Connection", "close");
   if (failures.has(name) && failures.get(name) < 3) {
     failures.set(name, failures.get(name) + 1);
     response.writeHead(503).end();
-  } else if (/^sample(?:\.m3u8|[0-4]\.ts)$/.test(name)) {
-    response.end(fs.readFileSync(path.join(root, name)));
+  } else if (/^(?:sample(?:\.m3u8|[0-4]\.ts)|(?:audio|video)(?:\.m3u8|-init\.mp4|\d+\.m4s))$/.test(name)) {
+    const file = fs.readFileSync(path.join(root, name));
+    response.setHeader("Accept-Ranges", "bytes");
+    if (interrupted.get(name) === 0) {
+      const cut = Math.floor(file.length / 2);
+      interrupted.set(name, cut);
+      response.writeHead(200, { "Content-Length": file.length });
+      response.write(file.subarray(0, cut), () => response.destroy());
+      return;
+    }
+    const offset = Number(/^bytes=(\d+)-$/.exec(request.headers.range ?? "")?.[1] ?? 0);
+    if (offset > 0) {
+      if (interrupted.get(name) === offset) resumed.add(name);
+      response.writeHead(206, { "Content-Range": `bytes ${offset}-${file.length - 1}/${file.length}`, "Content-Length": file.length - offset });
+    }
+    response.end(file.subarray(offset));
   } else {
     response.writeHead(404).end();
   }
@@ -31,19 +48,36 @@ try {
     "-f", "hls", "-hls_time", "1", "-hls_list_size", "0", "sample.m3u8");
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  const url = `http://127.0.0.1:${server.address().port}/sample.m3u8`;
+  const base = `http://127.0.0.1:${server.address().port}`;
   const item = { externalId: "room", mediaType: "video", pageUrl: "https://chaturbate.com/room/" };
   const request = await chaturbate.resolveDownload({ config: {} }, item);
-  // Supply extractor metadata locally. yt-dlp still launches the configured capture command.
-  fs.writeFileSync(path.join(root, "info.json"), JSON.stringify({
-    id: "room", title: "room", extractor: "Chaturbate", extractor_key: "Chaturbate",
-    webpage_url: item.pageUrl, is_live: true, url, protocol: "m3u8", ext: "mp4",
-  }));
-  const args = request.args.slice(0, -1).map(arg => arg.replace("{output}", "capture.mkv"));
-  await promisify(execFile)(request.command, ["--ignore-config", "--load-info-json", "info.json", ...args], { cwd: root, timeout: 30_000 });
+  async function capture(metadata, filename) {
+    // Supply extractor metadata locally. yt-dlp still launches the configured capture command.
+    fs.writeFileSync(path.join(root, "info.json"), JSON.stringify({
+      id: "room", title: "room", extractor: "Chaturbate", extractor_key: "Chaturbate",
+      webpage_url: item.pageUrl, is_live: true, ...metadata,
+    }));
+    const args = request.args.slice(0, -1).map(arg => arg.replace("{output}", filename));
+    await promisify(execFile)(request.command, ["--ignore-config", "--load-info-json", "info.json", ...args], { cwd: root, timeout: 30_000 });
+  }
+  await capture({ url: `${base}/sample.m3u8`, protocol: "m3u8", ext: "mp4" }, "capture.mkv");
   assert.deepEqual([...failures.values()], [3, 3], "the capture must encounter both simulated outages");
+  assert.deepEqual(resumed, new Set(interrupted.keys()), "each interrupted download must resume at the missing byte");
   assert.equal(hashes("capture.mkv"), hashes("sample.m3u8"), "decoded video frames and audio samples must match the source");
-  console.log("Chaturbate HLS capture recovered both interrupted segments with matching audio and video hashes");
+  // Split fMP4 renditions: interrupt the initial audio and a later video segment.
+  const formats = ["video", "audio"].map((track) => {
+    ffmpeg("-i", "sample.m3u8", "-map", track === "video" ? "0:v:0" : "0:a:0", "-c", "copy",
+      ...(track === "audio" ? ["-bsf:a", "aac_adtstoasc"] : []), "-f", "hls", "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", `${track}-init.mp4`,
+      "-hls_time", "1", "-hls_list_size", "0", `${track}.m3u8`);
+    return { format_id: track, protocol: "m3u8", url: `${base}/${track}.m3u8`, ext: "mp4",
+      vcodec: track === "video" ? "h264" : "none", acodec: track === "audio" ? "aac" : "none" };
+  });
+  interrupted.set("audio0.m4s", 0);
+  interrupted.set("video3.m4s", 0);
+  await capture({ formats }, "split.mkv");
+  assert.deepEqual(resumed, new Set(interrupted.keys()));
+  assert.equal(hashes("split.mkv"), hashes("video.m3u8", "audio.m3u8"));
+  console.log("Muxed and separate HLS tracks survived HTTP outages and truncated segments with matching audio and video hashes");
 } finally {
   server.closeAllConnections();
   server.close();

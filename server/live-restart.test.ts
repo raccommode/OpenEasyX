@@ -141,6 +141,21 @@ describe("unfinished live capture files", () => {
     } finally { queue.stop(); db.close(); vi.unstubAllEnvs(); }
   }, 15_000);
 
+  it("reports provider denial without exposing the signed playlist or publishing an empty recording", async () => {
+    const { db, plugins, mediaDir, source } = await setup(true);
+    scan(db, source, "console.error('HTTP error 403 Forbidden on https://example.test/live.m3u8?session=private'); process.exit(1)");
+    const [item] = liveItems(db);
+    const queue = new DownloadQueue(db, plugins, mediaDir);
+    try {
+      await queue.start();
+      await waitFor(() => db.getItem(item.id)?.status === "failed");
+      const failed = db.getItem(item.id)!;
+      expect(failed.error).toContain("HTTP 403");
+      expect(failed.error).not.toContain("session=");
+      expect(failed.storagePath).toBeUndefined();
+    } finally { queue.stop(); db.close(); }
+  });
+
   it("fails an extractor that opens a part and never writes media", async () => {
     vi.stubEnv("EASYX_LIVE_STALL_SECONDS", "1");
     const { db, plugins, mediaDir, source } = await setup(true);
@@ -190,6 +205,58 @@ describe("unfinished live capture files", () => {
 });
 
 describe("live recordings across an application restart", () => {
+  it("admits queued transfers during recovery and releases interrupted rooms with no media", async () => {
+    const { root, db, plugins, mediaDir, source } = await setup(true);
+    db.updateSettings({ maxConcurrentDownloads: 1 });
+    const items = ["recover", "empty", "stopping", "waiting"].map((id) => {
+      const room = { ...candidate(), pageUrl: source.profileUrl + "/" + id, externalId: id };
+      db.ingestItems(source, [room]);
+      return db.getItemBySourceExternalId(source.id, id)!;
+    });
+    const [recover, empty, stopping, waiting] = items;
+    for (const item of [recover, empty]) db.setItemStatus(item.id, "downloading");
+    db.setItemStatus(stopping.id, "stopping");
+    const dir = path.join(mediaDir, ".downloads", recover.id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.copyFileSync(interruptedCapture(root), path.join(dir, "live-capture.mkv.part"));
+    const queue = new DownloadQueue(db, plugins, mediaDir);
+    try {
+      const recovered = queue.start();
+      expect(db.getItem(recover.id)?.status).toBe("stopping");
+      expect(db.getItem(waiting.id)?.status).toBe("downloading");
+      for (const item of [empty, stopping]) {
+        expect(db.getItem(item.id)?.status).toBe("cancelled");
+        const next = db.liveScanCandidates(source, [{ ...candidate(), externalId: item.externalId, pageUrl: item.pageUrl }]);
+        expect(next[0]?.externalId).toMatch(/#live_/);
+      }
+      queue.cancel(waiting.id);
+      await recovered;
+      expectPlayableMp4(path.join(mediaDir, db.getItem(recover.id)!.storagePath!));
+      await waitFor(() => db.getItem(waiting.id)?.status === "cancelled");
+    } finally { queue.stop(); db.close(); }
+  });
+
+  it("lets the activity controls stop and cancel orphaned rows", async () => {
+    const { root, db, plugins, mediaDir, source } = await setup(true);
+    scan(db, source);
+    const [item] = liveItems(db);
+    const queue = new DownloadQueue(db, plugins, mediaDir);
+    try {
+      db.setItemStatus(item.id, "downloading");
+      const dir = path.join(mediaDir, ".downloads", item.id);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.copyFileSync(interruptedCapture(root), path.join(dir, "live-capture.mkv.part"));
+      expect(queue.stopRecording(item.id)?.status).toBe("stopping");
+      await waitFor(() => db.getItem(item.id)?.status === "completed");
+      expectPlayableMp4(path.join(mediaDir, db.getItem(item.id)!.storagePath!));
+      scan(db, source, undefined, Date.now() + 60_000);
+      const next = liveItems(db).find((row) => row.id !== item.id)!;
+      db.setItemStatus(next.id, "stopping");
+      expect(queue.cancel(next.id)?.status).toBe("cancelled");
+      expect(scan(db, source, undefined, Date.now() + 100_000)).toHaveLength(0);
+    } finally { queue.stop(); db.close(); }
+  });
+
   it("saves running live recordings on shutdown instead of discarding them", async () => {
     const { db, plugins, mediaDir, source } = await setup();
     const queue = new DownloadQueue(db, plugins, mediaDir); queue.start();

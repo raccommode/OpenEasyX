@@ -25,7 +25,7 @@ describe("download concurrency ceiling", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "easyx-concurrency-")); const db = new Database(root);
     const person = db.createPerformer({ name: "Alice" });
     const source = db.addSource(person.id, "test", { externalId: "s", label: "s", profileUrl: "https://test.test/alice", domain: "test.test" });
-    db.updateSettings({ autoQueueDiscovered: true, maxConcurrentDownloads: 24 });
+    db.updateSettings({ autoQueueDiscovered: true, maxConcurrentDownloads: 4 });
     db.ingestItems(source, Array.from({ length: 15 }, (_, n) => ({ externalId: String(n), mediaType: "video" as const })));
     const plugins = {
       get: () => ({ resolveDownload: (context: PluginContext) => new Promise((_resolve, reject) => context.signal!.addEventListener("abort", () => reject(new Error("Stopped")), { once: true })) }),
@@ -34,7 +34,9 @@ describe("download concurrency ceiling", () => {
     const queue = new DownloadQueue(db, plugins, path.join(root, "media"));
     try {
       queue.start();
-      expect(db.listItems().filter((item) => item.status === "downloading")).toHaveLength(12);
+      expect(db.listItems().filter((item) => item.status === "downloading")).toHaveLength(4);
+      db.updateSettings({ maxConcurrentDownloads: 24 });
+      await vi.waitFor(() => expect(db.listItems().filter((item) => item.status === "downloading")).toHaveLength(12), { timeout: 4000 });
       expect(db.listItems().filter((item) => item.status === "queued")).toHaveLength(3);
     } finally {
       queue.stop(); await new Promise((resolve) => setImmediate(resolve)); db.close(); fs.rmSync(root, { recursive: true, force: true });

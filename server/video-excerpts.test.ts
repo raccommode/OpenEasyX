@@ -2,10 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Database } from "./database.js";
 import { DownloadQueue } from "./downloader.js";
 import { PluginManager } from "./plugin-manager.js";
+import * as videoMatching from "./video-matching.js";
 import { fingerprintVideo, videoFileStamp } from "./video-matching.js";
 
 const assets = fs.mkdtempSync(path.join(os.tmpdir(), "easyx-excerpt-assets-"));
@@ -45,7 +46,7 @@ async function fixture() {
       const done = db.getItem(id)!; expect(done.error).toBeUndefined(); return done;
     } finally { queue.stop(); }
   };
-  return { root, media, db, performer, source, add, download };
+  return { root, media, db, performer, source, add, download, queue };
 }
 
 describe("downloaded video excerpts", () => {
@@ -102,6 +103,57 @@ describe("downloaded video excerpts", () => {
     expect(done.duplicateReason).toBeUndefined(); expect(done.duplicateOf).toBeUndefined();
     expect(db.getVideoFingerprint(original.id, videoFileStamp(saved))?.duration).toBe(16);
   }, 20_000);
+  it("uses a cached match before decoding any of 40 unindexed candidates", async () => {
+    const { media, db, add, download } = await fixture();
+    const saved = path.join(media, "full.mp4"); fs.copyFileSync(fullFile, saved);
+    const original = add("full", fullFile);
+    db.setItemStatus(original.id, "completed", { storagePath: "full.mp4" });
+    db.setVideoFingerprint(original.id, videoFileStamp(saved), await fingerprintVideo(saved, AbortSignal.timeout(10_000)));
+    for (let i = 0; i < 40; i++) {
+      const name = `cold-${i}.mp4`;
+      fs.writeFileSync(path.join(media, name), "unindexed");
+      db.setItemStatus(add(name, fullFile).id, "completed", { storagePath: name });
+    }
+    const decode = vi.spyOn(videoMatching, "fingerprintVideo");
+    try {
+      const done = await download(add("clip", clipFile).id);
+      expect(done.duplicateOf).toBe(original.id);
+      expect(decode).toHaveBeenCalledTimes(1);
+    } finally { decode.mockRestore(); }
+  });
+
+  it("can skip clip matching while still detecting exact duplicates", async () => {
+    const { db, add, download } = await fixture();
+    db.updateSettings({ checkVideoExcerpts: false });
+    const decode = vi.spyOn(videoMatching, "fingerprintVideo");
+    try {
+      const full = await download(add("full", fullFile).id);
+      const clip = await download(add("clip", clipFile).id);
+      expect(clip.status).toBe("completed");
+      expect((await download(add("copy", fullFile).id)).duplicateOf).toBe(full.id);
+      expect(decode).not.toHaveBeenCalled();
+    } finally { decode.mockRestore(); }
+  });
+
+  it("starts the next transfer while a comparison holds the only finalizer for that performer", async () => {
+    const { db, add, queue } = await fixture();
+    db.updateSettings({ maxConcurrentDownloads: 1 });
+    const first = add("first", fullFile);
+    const second = add("second", clipFile);
+    db.setItemStatus(first.id, "queued");
+    const decode = vi.spyOn(videoMatching, "fingerprintVideo").mockImplementationOnce((_file, signal) =>
+      new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true })));
+    try {
+      await queue.start();
+      await vi.waitFor(() => expect(decode).toHaveBeenCalled(), { timeout: 5000 });
+      db.setItemStatus(second.id, "queued");
+      await vi.waitFor(() => expect(db.getItem(second.id)?.progress).toBe(0.99), { timeout: 5000 });
+      queue.cancel(first.id);
+      await vi.waitFor(() => expect(db.getItem(second.id)?.status).toBe("completed"), { timeout: 5000 });
+      expect(db.getItem(first.id)?.status).toBe("cancelled");
+    } finally { queue.stop(); decode.mockRestore(); }
+  }, 15_000);
+
   it("keeps unsupported videos instead of failing a successful download", async () => {
     const { root, media, add, download } = await fixture();
     const broken = path.join(root, "opaque.mp4"); fs.writeFileSync(broken, "opaque data");

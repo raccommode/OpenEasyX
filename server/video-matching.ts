@@ -10,7 +10,7 @@ const VERIFY_FPS = 4;
 const PIXELS = 32 * 32 * 3;
 const MIN_SECONDS = 10;
 const MAX_SECONDS = 6 * 3600;
-const MAX_CLIP_SECONDS = 30 * 60;
+export const MAX_CLIP_SECONDS = 30 * 60;
 const bits = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
 
 export function videoFileStamp(file: string) {
@@ -65,12 +65,13 @@ export function containmentOffsets(clip: VideoFingerprint, full: VideoFingerprin
   if (!anchors.length) return [];
   const result: number[] = [];
   const lastOffset = Math.floor((full.duration - clip.duration) * INDEX_FPS);
+  const maxMisses = anchors.length - Math.ceil(anchors.length * 0.9);
   for (let offset = 0; offset <= lastOffset; offset++) {
-    let matches = 0;
+    let misses = 0;
     for (const index of anchors) {
-      if (distance(clip.hashes[index], full.hashes[index + offset]) <= 32) matches++;
+      if (distance(clip.hashes[index], full.hashes[index + offset]) > 32 && ++misses > maxMisses) break;
     }
-    if (matches >= Math.ceil(anchors.length * 0.9)) result.push(offset / INDEX_FPS);
+    if (misses <= maxMisses) result.push(offset / INDEX_FPS);
     // Many possible locations mean ambiguous/repeating footage: keep the clip.
     if (result.length > 12) return [];
   }
@@ -121,12 +122,12 @@ function capture(command: string, args: string[], signal: AbortSignal, limit: nu
   });
 }
 
-export async function fingerprintVideo(file: string, signal: AbortSignal): Promise<VideoFingerprint | undefined> {
+export async function fingerprintVideo(file: string, signal: AbortSignal, maxSeconds = MAX_SECONDS): Promise<VideoFingerprint | undefined> {
   const probe = await capture("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "format=duration:stream=duration", "-of", "json", file], signal, 64 * 1024, 10_000);
   const info = JSON.parse(probe.toString("utf8"));
   const duration = Number(info.streams?.[0]?.duration ?? info.format?.duration);
-  if (!info.streams?.length || !Number.isFinite(duration) || duration < MIN_SECONDS || duration > MAX_SECONDS) return undefined;
-  const frames = await capture("ffmpeg", ["-nostdin", "-v", "error", "-threads", "1", "-i", file, "-map", "0:v:0", "-an", "-sn", "-vf", `fps=${INDEX_FPS},scale=17:8:flags=area,format=gray`, "-threads", "1", "-f", "rawvideo", "pipe:1"], signal, Math.ceil(MAX_SECONDS * INDEX_FPS + 2) * 136, 120_000);
+  if (!info.streams?.length || !Number.isFinite(duration) || duration < MIN_SECONDS || duration > maxSeconds) return undefined;
+  const frames = await capture("ffmpeg", ["-nostdin", "-v", "error", "-threads", "2", "-i", file, "-map", "0:v:0", "-an", "-sn", "-vf", `fps=${INDEX_FPS},scale=17:8:flags=area,format=gray`, "-threads", "1", "-f", "rawvideo", "pipe:1"], signal, Math.ceil(MAX_SECONDS * INDEX_FPS + 2) * 136, 120_000);
   const count = frames.length / 136;
   // Reject truncated/partial analysis rather than comparing only its beginning.
   if (!Number.isInteger(count) || Math.abs(count / INDEX_FPS - duration) > 1) return undefined;
@@ -136,7 +137,7 @@ export async function fingerprintVideo(file: string, signal: AbortSignal): Promi
 }
 
 async function verificationFrames(file: string, start: number, duration: number, signal: AbortSignal) {
-  return capture("ffmpeg", ["-nostdin", "-v", "error", "-threads", "1", "-ss", start.toFixed(3), "-i", file,
+  return capture("ffmpeg", ["-nostdin", "-v", "error", "-threads", "2", "-ss", start.toFixed(3), "-i", file,
     "-t", duration.toFixed(3), "-map", "0:v:0", "-an", "-sn", "-vf", `fps=${VERIFY_FPS},scale=32:32:flags=area,format=rgb24`,
     "-threads", "1", "-f", "rawvideo", "pipe:1"], signal, (MAX_CLIP_SECONDS + 3) * VERIFY_FPS * PIXELS, 120_000);
 }

@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { definePlugin, type LiveCam, type LiveCamFavoriteSnapshot, type LiveCamPage, type MediaCandidate, type PluginContext } from "../../packages/plugin-sdk/index.js";
 import { configuredArgs, runYtDlpJson, testYtDlp, ytDlpDownload, ytDlpLiveStream } from "../yt-dlp-utils.js";
 
-const OFFLINE = ["offline", "not currently broadcasting", "room is currently away", "no videos found", "not live"];
+const OFFLINE = ["offline", "not currently broadcasting", "room is currently away", "performer is currently away", "hidden session in progress", "room is currently in a private show", "room is password protected", "no videos found", "not live"];
 const FOLLOW_PAGE_SIZE = 90;
 const MAX_FOLLOWED_CAMS = 5_000;
 const verifiedAccountSessions = new Set<string>();

@@ -178,6 +178,7 @@ export function ffmpegHlsRetryArgs(): string[] {
   let help = "";
   const ffmpeg = hlsFfmpegDir ? path.join(hlsFfmpegDir, "ffmpeg") : "ffmpeg";
   try { help = String(spawnSync(ffmpeg, ["-hide_banner", "-h", "demuxer=hls"], { encoding: "utf8", timeout: 10_000 }).stdout ?? ""); } catch { /* No FFmpeg. */ }
-  hlsRetryArgs = [...(help.includes("seg_max_retry") ? ["-seg_max_retry", "3"] : []), ...(help.includes("max_reload") ? ["-max_reload", "10"] : []), ...(help.includes("m3u8_hold_counters") ? ["-m3u8_hold_counters", "10"] : [])];
+  const reconnect = hlsFfmpegDir ? ["-reconnect", "1", "-reconnect_max_retries", "3", "-reconnect_delay_total_max", "5"] : [];
+  hlsRetryArgs = [...reconnect, ...(help.includes("seg_max_retry") ? ["-seg_max_retry", "3"] : []), ...(help.includes("max_reload") ? ["-max_reload", "10"] : []), ...(help.includes("m3u8_hold_counters") ? ["-m3u8_hold_counters", "10"] : [])];
   return hlsRetryArgs;
 }

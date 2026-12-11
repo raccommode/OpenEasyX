@@ -201,6 +201,7 @@ export class Database {
     this.setDefault("retentionDays", 0);
     this.setDefault("maxConcurrentDownloads", 2);
     this.setDefault("autoQueueDiscovered", true);
+    this.setDefault("checkVideoExcerpts", true);
     this.setDefault("defaultScrapeIntervalMinutes", 360);
     this.setDefault("defaultLiveIntervalSeconds", 10);
     for (const [key, value] of Object.entries(outputDefaults)) this.setDefault(key, value);
@@ -690,7 +691,7 @@ export class Database {
         AND COALESCE(page_url,?)=? ORDER BY CASE WHEN status IN ('available','queued','downloading','paused','stopping','cancelling') THEN 0 ELSE 1 END,
         created_at DESC,rowid DESC LIMIT 1`).get(source.id, source.profileUrl, room) as any;
       if (previous && ["available", "queued", "downloading", "paused", "stopping", "cancelling"].includes(previous.status)) return [];
-      if (state.suppressed || (previous && ["cancelled", "deleted"].includes(previous.status) && !state.offline)) return [];
+      if (state.suppressed || (previous?.status === "deleted" && !state.offline)) return [];
       if (!previous) {
         this.sqlite.prepare("UPDATE live_recording_state SET offline=0 WHERE source_id=? AND room_url=?").run(source.id, room);
         return [candidate];
@@ -699,7 +700,7 @@ export class Database {
       const started = Date.parse(previous.download_started_at ?? "");
       const short = previous.status === "failed" || !Number.isFinite(started) || ended - started < 300_000;
       const delay = Math.min(900_000, 45_000 * 2 ** Math.min(state.retries, 5));
-      if (!state.offline && short && (!Number.isFinite(ended) || nowMs - ended < delay)) return [];
+      if (!state.offline && previous.status !== "cancelled" && short && (!Number.isFinite(ended) || nowMs - ended < delay)) return [];
       const retries = short && !state.offline ? state.retries + 1 : 0;
       this.sqlite.prepare("UPDATE live_recording_state SET offline=0,retries=? WHERE source_id=? AND room_url=?").run(retries, source.id, room);
       const session = id("live");
@@ -841,8 +842,8 @@ export class Database {
 
   requeueInterruptedDownloads() {
     const stamp = now();
-    const queued = this.sqlite.prepare("UPDATE items SET status='queued',progress=0,downloaded_bytes=0,error=NULL,download_started_at=NULL,download_finished_at=NULL,updated_at=? WHERE status='downloading'").run(stamp);
-    const cancelled = this.sqlite.prepare("UPDATE items SET status='cancelled',error=NULL,download_finished_at=?,updated_at=? WHERE status IN ('stopping','cancelling')").run(stamp, stamp);
+    const queued = this.sqlite.prepare("UPDATE items SET status='queued',progress=0,downloaded_bytes=0,error=NULL,download_started_at=NULL,download_finished_at=NULL,updated_at=? WHERE status='downloading' AND json_extract(metadata_json,'$.live') IS NOT 1").run(stamp);
+    const cancelled = this.sqlite.prepare("UPDATE items SET status='cancelled',error=NULL,download_finished_at=?,updated_at=? WHERE status='cancelling' OR (status='stopping' AND json_extract(metadata_json,'$.live') IS NOT 1)").run(stamp, stamp);
     return Number(queued.changes) + Number(cancelled.changes);
   }
 
@@ -874,9 +875,11 @@ export class Database {
     return row ? this.mapItem(row) : undefined;
   }
 
-  completedVideos(performerId: string, exceptId: string): DownloadItem[] {
-    return (this.sqlite.prepare("SELECT * FROM items WHERE performer_id=? AND id<>? AND media_type='video' AND status='completed' AND storage_path IS NOT NULL ORDER BY created_at DESC")
-      .all(performerId, exceptId) as any[]).map(this.mapItem);
+  completedVideoPaths(performerId: string, exceptId: string) {
+    return this.sqlite.prepare(`SELECT i.id, i.storage_path AS storagePath, f.file_stamp AS cachedStamp
+      FROM items i LEFT JOIN video_fingerprints f ON f.item_id=i.id
+      WHERE i.performer_id=? AND i.id<>? AND i.media_type='video' AND i.status='completed' AND i.storage_path IS NOT NULL
+      ORDER BY i.created_at DESC`).all(performerId, exceptId) as Array<{ id: string; storagePath: string; cachedStamp: string | null }>;
   }
 
   getVideoFingerprint(itemId: string, fileStamp: string): VideoFingerprint | null | undefined {

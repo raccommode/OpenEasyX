@@ -9,8 +9,18 @@ COPY plugins ./plugins
 COPY packages ./packages
 RUN npm run build
 
-# Bookworm's FFmpeg 5 skips an HLS segment after a transient fetch error.
-FROM mwader/static-ffmpeg:8.1.2@sha256:33f770f812cbfc3de96c547157fc9faf8bd95a36481753439ffa761045167585 AS hls-ffmpeg
+# FFmpeg's HLS demuxer does not forward HTTP reconnect options to its segment
+# requests. Build the capture binaries with those options passed through.
+FROM debian:bookworm-slim AS hls-ffmpeg
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential libssl-dev nasm patch pkg-config xz-utils zlib1g-dev
+WORKDIR /build
+ADD --checksum=sha256:464beb5e7bf0c311e68b45ae2f04e9cc2af88851abb4082231742a74d97b524c https://ffmpeg.org/releases/ffmpeg-8.1.2.tar.xz ffmpeg.tar.xz
+COPY scripts/ffmpeg/hls-reconnect.patch .
+RUN tar -xf ffmpeg.tar.xz --strip-components=1 && patch -p1 < hls-reconnect.patch \
+    && ./configure --disable-doc --disable-debug --disable-autodetect --enable-openssl --enable-zlib --enable-version3 \
+        --disable-encoders --disable-devices --disable-filters --disable-decoders \
+        --enable-decoder=h264,hevc,av1,vp9,aac,mp3,opus,ac3,eac3,mpeg2video \
+    && make -j"$(nproc)" ffmpeg ffprobe
 
 FROM node:24-bookworm-slim
 ENV NODE_ENV=production PORT=3210 EASYX_DATA_DIR=/data EASYX_MEDIA_DIR=/media EASYX_EXTERNAL_PLUGINS_DIR=/plugins
@@ -29,7 +39,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY package*.json ./
 RUN npm ci --omit=dev
-COPY --from=hls-ffmpeg /ffmpeg /ffprobe /opt/hls-ffmpeg/
+COPY --from=hls-ffmpeg /build/ffmpeg /build/ffprobe /opt/hls-ffmpeg/
 ENV EASYX_HLS_FFMPEG_DIR=/opt/hls-ffmpeg
 COPY --from=build /app/server ./server
 COPY --from=build /app/plugins ./plugins

@@ -32,6 +32,14 @@ describe("Chaturbate plugin", () => {
     }
   });
 
+  it("treats a hidden session as the end of the public broadcast", async () => {
+    const context = { config: {}, fetch, log: vi.fn(), runCommand: vi.fn().mockResolvedValue({ exitCode: 1, stderr: "ERROR: [Chaturbate] alice: Hidden session in progress" }) };
+    const source = { id: "source", externalId: "alice", performerId: "alice", profileUrl: "https://chaturbate.com/alice/", domain: "chaturbate.com" };
+    await expect(chaturbate.listMedia!(context, source)).resolves.toEqual([]);
+    context.runCommand.mockResolvedValue({ exitCode: 1, stderr: "HTTP Error 403: Forbidden" });
+    await expect(chaturbate.listMedia!(context, source)).rejects.toThrow("403");
+  });
+
   it("selects native 720p with audio for recordings without limiting live playback", async () => {
     const context = { config: { recordingMaxHeight: 720 }, fetch, log: vi.fn(), runCommand: vi.fn(async () => ({ exitCode: 0, stderr: "", stdout: '{"url":"https://cdn.test/master.m3u8"}' })) };
     const request = await chaturbate.resolveDownload!(context, { externalId: "live", mediaType: "video", pageUrl: "https://chaturbate.com/alice/" });

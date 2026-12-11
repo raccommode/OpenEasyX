@@ -41,7 +41,9 @@ For example, folder `{performer}` and filename `{site}-{date}-{filename}` store 
 
 The **Live recording preset** setting defaults to the original stream without re-encoding. Optional presets produce MP4 with H.264 high quality, H.264 smaller files (up to 720p), or H.265/HEVC. Encoding runs after a live recording ends or **Stop and save** is selected; it requires extra CPU and temporary storage. The file is added to the library only after encoding completes. Ordinary video downloads and photos are not re-encoded. If encoding fails, the captured source is kept under `.recording-recovery` and its recovery path is shown in the Activity error.
 
-Active transfers stay below `/media/.downloads` and are never exposed to the library. On restart, interrupted transfers are discarded and queued again from zero.
+Active transfers stay below `/media/.downloads`. After a restart, the queue starts new transfers while it saves interrupted live recordings from their staged media. A recording with no captured media releases its room for the next scheduled scan. Ordinary interrupted downloads restart from zero.
+
+Under **Settings → Automation**, **Check for duplicate video clips** compares a download with longer videos of the same performer. Matching uses cached fingerprints first, tries at most one unindexed original per clip, and releases the download slot before comparison. If the matcher is busy or exceeds its 10-second budget, the download is kept. Turning this option off preserves exact duplicate detection.
 
 Live creator favorites are saved locally immediately. Connected-provider synchronization runs in the background with a visible status, and pending changes survive restarts and retry during account synchronization. A provider outage or expired login does not discard a saved local favorite.
 
