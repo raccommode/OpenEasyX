@@ -331,7 +331,7 @@ export class DownloadQueue {
           } : undefined);
         } catch (error) {
           if (capturePath && !capturedFile(temporaryDirectory) && error instanceof Error && /HTTP (?:error )?403\b|Server returned 403\b/i.test(error.message)) {
-            throw new Error("The streaming provider denied the recording request (HTTP 403). No media was received. Check access to the room with the connected account.");
+            throw new Error("The streaming provider denied the recording request (HTTP 403). No media was received.");
           }
           if (stalledBeforeMedia && !capturedFile(temporaryDirectory)) throw new Error("Live capture timed out before any media was recorded");
           if (!capturePath || request.requireSuccessfulExit || control.action === "cancel" || control.action === "delete" || !capturedFile(temporaryDirectory)) throw error;

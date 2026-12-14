@@ -61,7 +61,9 @@ In **Plugins → Chaturbate Live**, set **Maximum recording height** to `720`, f
 
 To avoid re-encoding, keep **Settings → Live recording preset** on **Original stream — no re-encoding**. The **H.264 — smaller files** preset still performs a CPU-intensive conversion after capture; it is independent of the plugin's native resolution limit. New plugin settings apply to recordings started afterward.
 
-Chaturbate stream extraction uses IPv4 by default to avoid unreachable IPv6 routes in containers. The **Use IPv4 for stream extraction** setting can be disabled on networks requiring IPv6. It applies to yt-dlp's metadata and playlist requests; FFmpeg makes its own connections while capturing. If errors persist, check connectivity from the Open EasyX container and the recording error in Activity.
+Chaturbate playback uses HTTP/2. For recordings, a temporary relay on the container's loopback interface fetches playlists, initialization data and segments for FFmpeg. It starts and stops with each recording and needs no exposed port. The Docker image includes the required yt-dlp and curl_cffi support. If you run from source, install `yt-dlp[default,curl-cffi]` and check that `yt-dlp --list-impersonate-targets` lists Firefox.
+
+**Use IPv4 for stream extraction** applies to extraction, playback and recording. Disable it on networks that require IPv6. If Activity reports HTTP 403, check that the public room plays on the same network. A 403 alone does not identify an account problem. When reporting errors, leave out cookies and signed stream URLs.
 
 ## Video player gestures and casting
 

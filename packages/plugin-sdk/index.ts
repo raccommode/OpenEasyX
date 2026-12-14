@@ -200,6 +200,8 @@ export type LiveStream = {
   audioUrl?: string;
   headers?: Record<string, string>;
   contentType?: string;
+  /** Optional provider transport for the player proxy, including child playlists and segments. */
+  request?: (url: URL, options: { headers: Record<string, string>; signal: AbortSignal }) => Promise<Response>;
 };
 
 export type DubbingReferenceVideo = { mediaId: string; fingerprint: string; source: string };

@@ -17,7 +17,8 @@ export type LiveCamFavoriteSyncResult = {
 
 type RecordingOptions = { recordingMaxHeight?: number; scraperPluginId?: string; scrapeEnabled?: boolean };
 
-type ProxyEntry = { url?: string; body?: string; headers: Record<string, string>; expiresAt: number };
+type ProxySource = { headers: Record<string, string>; request?: LiveStream["request"]; scope?: string };
+type ProxyEntry = ProxySource & { url?: string; body?: string; expiresAt: number };
 type ProviderResult = { items: PublicLiveCam[]; total: number; status: LiveCamProviderStatus };
 type LiveCamListQuery = LiveCamQuery & { providerId?: string; favoritesOnly?: boolean };
 
@@ -34,6 +35,7 @@ function usernameFromUrl(value: string): string {
 export class LiveCamService {
   private proxyEntries = new Map<string, ProxyEntry>();
   private proxyReverse = new Map<string, string>();
+  private nextProxyPrune = 0;
   private recentCams = new Map<string, { cam: PublicLiveCam; expiresAt: number }>();
   private snapshotLoads = new Map<string, Promise<LiveCamFavoriteSnapshot>>();
   private providerLoads = new Map<string, Promise<ProviderResult>>();
@@ -557,16 +559,18 @@ export class LiveCamService {
   }
 
   private registerProxy(stream: LiveStream): string {
+    // A transport can carry per-stream state. Only reuse its tokens within this playback session.
+    const source: ProxySource = { headers: stream.headers ?? {}, request: stream.request, scope: stream.request && randomBytes(16).toString("hex") };
     if (stream.audioUrl) {
-      const videoUrl = this.proxyUrl(stream.url, stream.headers ?? {}, ".m3u8");
-      const audioUrl = this.proxyUrl(stream.audioUrl, stream.headers ?? {}, ".m3u8");
+      const videoUrl = this.proxyUrl(stream.url, source, ".m3u8");
+      const audioUrl = this.proxyUrl(stream.audioUrl, source, ".m3u8");
       return this.proxyBody([
         "#EXTM3U", "#EXT-X-VERSION:6",
         `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Audio",DEFAULT=YES,AUTOSELECT=YES,URI="${audioUrl}"`,
         "#EXT-X-STREAM-INF:BANDWIDTH=6500000,AUDIO=\"audio\"", videoUrl, "",
       ].join("\n"), ".m3u8");
     }
-    return this.proxyUrl(stream.url, stream.headers ?? {}, ".m3u8");
+    return this.proxyUrl(stream.url, source, ".m3u8");
   }
 
   private proxyBody(body: string, suffix: string) {
@@ -575,32 +579,36 @@ export class LiveCamService {
     return `/api/live-cams/proxy/${token}${suffix}`;
   }
 
-  private proxyUrl(url: string, headers: Record<string, string>, suffix = "") {
+  private proxyUrl(url: string, { headers, request, scope }: ProxySource, suffix = "") {
     this.pruneProxyEntries();
-    const key = JSON.stringify([url, Object.entries(headers).sort(), suffix]);
+    const key = JSON.stringify([url, Object.entries(headers).sort(), suffix, scope]);
     const existingToken = this.proxyReverse.get(key); const existing = existingToken ? this.proxyEntries.get(existingToken) : undefined;
     if (existing && existing.expiresAt > Date.now()) {
       existing.expiresAt = Date.now() + 15 * 60_000;
       return `/api/live-cams/proxy/${existingToken}${suffix}`;
     }
     const token = randomBytes(24).toString("base64url");
-    this.proxyEntries.set(token, { url, headers, expiresAt: Date.now() + 15 * 60_000 });
+    this.proxyEntries.set(token, { url, headers, request, scope, expiresAt: Date.now() + 15 * 60_000 });
     this.proxyReverse.set(key, token);
     return `/api/live-cams/proxy/${token}${suffix}`;
   }
 
   private pruneProxyEntries() {
     const now = Date.now();
+    // A single LL-HLS refresh can register dozens of parts for each track.
+    // Expiry is still checked on every lookup.
+    if (now < this.nextProxyPrune) return;
+    this.nextProxyPrune = now + 30_000;
     for (const [token, entry] of this.proxyEntries) if (entry.expiresAt <= now) this.proxyEntries.delete(token);
     for (const [key, token] of this.proxyReverse) if (!this.proxyEntries.has(token)) this.proxyReverse.delete(key);
   }
 
-  private rewritePlaylist(body: string, sourceUrl: string, headers: Record<string, string>) {
+  private rewritePlaylist(body: string, sourceUrl: string, source: ProxySource) {
     const proxied = (raw: string) => {
       const absolute = new URL(raw, sourceUrl).toString();
       let suffix = "";
       try { const ext = new URL(absolute).pathname.match(/\.[a-z0-9]{1,8}$/i)?.[0]; if (ext) suffix = ext; } catch { /* Keep the token extensionless. */ }
-      return this.proxyUrl(absolute, headers, suffix);
+      return this.proxyUrl(absolute, source, suffix);
     };
     return body.split(/\r?\n/).map((line) => {
       if (!line) return line;
@@ -621,7 +629,7 @@ export class LiveCamService {
     for (const key of ["_HLS_msn", "_HLS_part", "_HLS_skip"]) {
       const value = text(query[key]); if (value) sourceUrl.searchParams.set(key, value);
     }
-    const response = await this.request(sourceUrl, { headers: { ...entry.headers, ...(range ? { range } : {}) }, signal: AbortSignal.timeout(25_000) });
+    const response = await (entry.request ?? this.request)(sourceUrl, { headers: { ...entry.headers, ...(range ? { range } : {}) }, signal: AbortSignal.timeout(25_000) });
     if (!response.ok) return reply.status(response.status).send({ error: `Live provider returned HTTP ${response.status}` });
     const contentType = response.headers.get("content-type") ?? "application/octet-stream";
     const buffer = Buffer.from(await response.arrayBuffer());
@@ -629,6 +637,6 @@ export class LiveCamService {
     reply.status(response.status).type(playlist ? "application/vnd.apple.mpegurl" : contentType).header("cache-control", "no-store");
     const contentRange = response.headers.get("content-range"); const acceptRanges = response.headers.get("accept-ranges");
     if (contentRange) reply.header("content-range", contentRange); if (acceptRanges) reply.header("accept-ranges", acceptRanges);
-    return reply.send(playlist ? this.rewritePlaylist(buffer.toString("utf8"), response.url, entry.headers) : buffer);
+    return reply.send(playlist ? this.rewritePlaylist(buffer.toString("utf8"), response.url || sourceUrl.href, entry) : buffer);
   }
 }

@@ -29,6 +29,23 @@ describe("Chaturbate plugin", () => {
     for (const args of [...vi.mocked(context.runCommand).mock.calls.map((call) => call[1]), request.args]) {
       expect(args.includes("--force-ipv4")).toBe(forceIpv4 !== false);
       expect(args).toEqual(expect.arrayContaining(["--cookies", "/private/cookies.txt"]));
+      expect(args[args.indexOf("--impersonate") + 1]).toBe("firefox");
+      expect(args[args.indexOf("--add-header") + 1]).toBe("Origin:https://chaturbate.com");
+    }
+    expect(request.args).toContain("EasyXHls:when=before_dl");
+    expect(request.args.at(-1)).toBe("https://chaturbate.com/alice/");
+  });
+
+  it("keeps a denied playlist distinct from an offline room and hides signed URLs", async () => {
+    const context = { config: {}, fetch, log: vi.fn(), runCommand: vi.fn().mockResolvedValue({
+      exitCode: 1, stderr: "ERROR: [Chaturbate] alice: Failed to download m3u8 information: HTTP Error 403: Forbidden https://cdn.test/a.m3u8?session=secret",
+    }) };
+    const cam = { id: "alice", username: "alice", pageUrl: "https://chaturbate.com/alice/" };
+    for (const result of [
+      () => chaturbate.listMedia!(context, { id: "source", externalId: "alice", performerId: "alice", profileUrl: cam.pageUrl, domain: "chaturbate.com" }),
+      () => chaturbate.resolveLiveStream!(context, cam),
+    ]) {
+      await expect(result()).rejects.toThrow(/^Chaturbate denied the live playlist request \(HTTP 403\)\.$/);
     }
   });
 

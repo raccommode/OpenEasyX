@@ -1,8 +1,27 @@
-import fs from "node:fs";
-import { chaturbateRequest } from "./request.js";
 import { createHash } from "node:crypto";
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import { definePlugin, type LiveCam, type LiveCamFavoriteSnapshot, type LiveCamPage, type MediaCandidate, type PluginContext } from "../../packages/plugin-sdk/index.js";
-import { configuredArgs, runYtDlpJson, testYtDlp, ytDlpDownload, ytDlpLiveStream } from "../yt-dlp-utils.js";
+import { configuredArgs, liveStreamFromInfo, runYtDlpJson, testYtDlp, ytDlpDownload } from "../yt-dlp-utils.js";
+import { playbackRequest } from "./playback.js";
+import { chaturbateRequest } from "./request.js";
+
+const streamArgs = ["--referer", "https://chaturbate.com/", "--add-header", "Origin:https://chaturbate.com", "--impersonate", "firefox"];
+
+async function liveInfo(context: PluginContext, pageUrl: string) {
+  try {
+    return await runYtDlpJson(context, [
+      "--skip-download", "--dump-single-json", "--socket-timeout", "20", ...streamArgs,
+      ...(context.config.forceIpv4 !== false ? ["--force-ipv4"] : []), ...configuredArgs(context.config), pageUrl,
+    ], 90_000);
+  } catch (error) {
+    if (error instanceof Error && /HTTP (?:error )?403\b/i.test(error.message)) {
+      const resource = /m3u8/i.test(error.message) ? "live playlist" : "live stream";
+      throw new Error(`Chaturbate denied the ${resource} request (HTTP 403).`);
+    }
+    throw error;
+  }
+}
 
 const OFFLINE = ["offline", "not currently broadcasting", "room is currently away", "performer is currently away", "hidden session in progress", "room is currently in a private show", "room is password protected", "no videos found", "not live"];
 const FOLLOW_PAGE_SIZE = 90;
@@ -259,7 +278,7 @@ export default definePlugin({
     settings: [
       { key: "cookiesFile", label: "Account session", type: "session", cookieDomains: ["chaturbate.com"], help: "Optional. Public rooms normally do not require an account session." },
       { key: "forceIpv4", label: "Use IPv4 for stream extraction", type: "boolean", default: true, help: "Avoids unreachable IPv6 routes when yt-dlp resolves or opens a recording. Disable only if your network requires IPv6." },
-      { key: "recordingMaxHeight", label: "Maximum recording height", type: "number", default: 0, help: "0 = best available; use 720, 480, or 1080 to capture a native stream at or below that height, with audio. A matching stream must be available. Choose Original stream in Settings → Live recording preset to avoid re-encoding." },
+      { key: "recordingMaxHeight", label: "Maximum recording height", type: "number", default: 0, help: "0 selects the best available quality. Set 720, 480, or 1080 to prefer a native stream up to that height with audio. If none fits, the closest higher resolution is used. Choose Original stream in Settings → Live recording preset to avoid re-encoding." },
     ],
   },
   async testConnection(context) {
@@ -277,7 +296,7 @@ export default definePlugin({
   async listMedia(context, source) {
     try {
       const profileUrl = normalizedChaturbateUrl(source.profileUrl);
-      const info = await runYtDlpJson(context, ["--skip-download", "--dump-single-json", "--socket-timeout", "20", "--referer", "https://chaturbate.com/", ...(context.config.forceIpv4 !== false ? ["--force-ipv4"] : []), ...configuredArgs(context.config), profileUrl], 90_000);
+      const info = await liveInfo(context, profileUrl);
       const candidate = chaturbateLiveCandidate(info, profileUrl);
       return candidate ? [candidate] : [];
     } catch (error) {
@@ -353,10 +372,15 @@ export default definePlugin({
   },
   async listFollowedLiveCams(context) { return followedSnapshot(context); },
   async setLiveCamFavorite(context, cam, favorite) { return setRemoteFavorite(context, cam, favorite); },
-  async resolveLiveStream(context, cam) { return ytDlpLiveStream(context, cam, { referer: "https://chaturbate.com/", forceIpv4: context.config.forceIpv4 !== false }); },
+  async resolveLiveStream(context, cam) {
+    const stream = liveStreamFromInfo(await liveInfo(context, cam.pageUrl), cam.username);
+    return { ...stream, request: playbackRequest(stream, context.config.forceIpv4 !== false) };
+  },
   async resolveDownload(context, item) {
     const maxHeight = Number(context.config.recordingMaxHeight ?? 0);
     if (!Number.isInteger(maxHeight) || maxHeight < 0) throw new Error("Maximum recording height must be 0 (best available) or a positive integer such as 720.");
-    return ytDlpDownload(item, context.config, { referer: "https://chaturbate.com/", live: true, hls: true, forceIpv4: context.config.forceIpv4 !== false, maxHeight });
+    const request = ytDlpDownload(item, context.config, { live: true, hls: true, forceIpv4: context.config.forceIpv4 !== false, maxHeight });
+    request.args.unshift(...streamArgs, "--plugin-dirs", fileURLToPath(new URL("./yt-dlp/", import.meta.url)), "--use-postprocessor", "EasyXHls:when=before_dl");
+    return request;
   },
 });

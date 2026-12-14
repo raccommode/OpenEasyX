@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import Fastify from "fastify";
 import { Database } from "./database.js";
 import { LiveCamService } from "./live-cams.js";
 import { PluginManager } from "./plugin-manager.js";
@@ -456,6 +457,49 @@ describe("Open EasyX live cams", () => {
     const { plugins, service } = await fixture(); plugins.install("org.easyx.viewer"); plugins.install("test.live");
     await expect(service.resolve("test.live", { id: "alice", username: "alice", pageUrl: "https://live.test/alice" }))
       .resolves.toEqual({ streamUrl: expect.stringMatching(/^\/api\/live-cams\/proxy\/[A-Za-z0-9_-]+\.m3u8$/) });
+  });
+
+  it("keeps each player's transport through split playlists, LL-HLS reloads, init and media ranges", async () => {
+    const { database, plugins, service } = await fixture();
+    plugins.install("test.live");
+    const api = Fastify();
+    api.get<{ Params: { token: string }; Querystring: Record<string, unknown> }>("/api/live-cams/proxy/:token",
+      (req, reply) => service.proxy(req.params.token, reply, req.query, req.headers.range));
+    const requests: string[] = [];
+    let session = 0;
+    plugins.get("test.live").resolveLiveStream = async () => {
+      const id = ++session;
+      return {
+        url: "https://edge.test/video.m3u8", audioUrl: "https://edge.test/audio.m3u8",
+        request: async (url, { headers }) => {
+          requests.push(`${id} ${url.pathname}${url.search}`);
+          if (url.pathname.endsWith(".m3u8")) return new Response('#EXTM3U\n#EXT-X-MAP:URI="init.mp4?session=secret"\npart.m4s?session=secret\n');
+          if (headers.range === "bytes=3-") return new Response("def", { status: 206, headers: { "content-range": "bytes 3-5/6" } });
+          return new Response("init");
+        },
+      };
+    };
+    const cam = { id: "alice", username: "alice", pageUrl: "https://live.test/alice/" };
+    try {
+      for (let id = 1; id <= 2; id++) {
+        const { streamUrl } = await service.resolve("test.live", cam);
+        const master = (await api.inject(streamUrl)).body;
+        const video = master.split("\n").find(line => line.startsWith("/api/"))!;
+        const audio = master.match(/URI="([^"]+)"/)![1];
+        const body = (await api.inject(video + "?_HLS_msn=42&_HLS_part=1&extra=no")).body;
+        expect(body).not.toContain("secret");
+        expect((await api.inject(audio)).body).toContain("#EXTM3U");
+        expect((await api.inject(body.match(/URI="([^"]+)"/)![1])).body).toBe("init");
+        const part = await api.inject({ url: body.split("\n")[2], headers: { range: "bytes=3-" } });
+        expect(part.statusCode).toBe(206);
+        expect(part.headers["content-range"]).toBe("bytes 3-5/6");
+        expect(part.body).toBe("def");
+        expect(requests.splice(0)).toEqual([
+          `${id} /video.m3u8?_HLS_msn=42&_HLS_part=1`, `${id} /audio.m3u8`,
+          `${id} /init.mp4?session=secret`, `${id} /part.m4s?session=secret`,
+        ]);
+      }
+    } finally { await api.close(); database.close(); }
   });
 
   it("uses provider totals and returns only the requested aggregate page", async () => {

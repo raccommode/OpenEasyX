@@ -15,14 +15,29 @@ const failures = new Map([["sample1.ts", 0], ["sample3.ts", 0]]);
 // A segment may open successfully and then lose its connection halfway through.
 const interrupted = new Map([["sample0.ts", 0], ["sample2.ts", 0]]);
 const resumed = new Set();
+const seen = new Set();
 const server = http.createServer((request, response) => {
-  const name = request.url.slice(1);
+  const [name, query] = request.url.slice(1).split("?");
   response.setHeader("Connection", "close");
+  // Reproduce an edge that accepts the extractor's HTTP client but rejects
+  // direct FFmpeg requests, including for the first playlist and signed init.
+  if (request.headers.origin !== "https://chaturbate.com" || request.headers.referer !== "https://chaturbate.com/"
+    || request.headers["icy-metadata"] || query !== "session=a%2Bb%3D") {
+    response.writeHead(403).end();
+    return;
+  }
+  seen.add(name);
   if (failures.has(name) && failures.get(name) < 3) {
     failures.set(name, failures.get(name) + 1);
     response.writeHead(503).end();
   } else if (/^(?:sample(?:\.m3u8|[0-4]\.ts)|(?:audio|video)(?:\.m3u8|-init\.mp4|\d+\.m4s))$/.test(name)) {
-    const file = fs.readFileSync(path.join(root, name));
+    let file = fs.readFileSync(path.join(root, name));
+    if (name.endsWith(".m3u8")) {
+      const body = file.toString()
+        .replace(/URI="([^"]+)"/g, 'URI="$1?session=a%2Bb%3D"')
+        .replace(/^([^#\s].+)$/gm, "http://127.0.0.1:" + server.address().port + "/$1?session=a%2Bb%3D");
+      file = Buffer.from(body);
+    }
     response.setHeader("Accept-Ranges", "bytes");
     if (interrupted.get(name) === 0) {
       const cut = Math.floor(file.length / 2);
@@ -60,7 +75,15 @@ try {
     const args = request.args.slice(0, -1).map(arg => arg.replace("{output}", filename));
     await promisify(execFile)(request.command, ["--ignore-config", "--load-info-json", "info.json", ...args], { cwd: root, timeout: 30_000 });
   }
-  await capture({ url: `${base}/sample.m3u8`, protocol: "m3u8", ext: "mp4" }, "capture.mkv");
+  const signed = (name) => base + "/" + name + ".m3u8?session=a%2Bb%3D";
+  assert.equal((await fetch(signed("sample"))).status, 403);
+  await assert.rejects(capture({ url: base + "/sample.m3u8?session=denied", protocol: "m3u8", ext: "mp4" }, "denied.mkv"), (error) => {
+    assert.match(error.stderr, /403/);
+    assert.doesNotMatch(error.stderr, /session=denied/);
+    return true;
+  });
+  assert.ok(!fs.existsSync(path.join(root, "denied.mkv")));
+  await capture({ url: signed("sample"), protocol: "m3u8", ext: "mp4" }, "capture.mkv");
   assert.deepEqual([...failures.values()], [3, 3], "the capture must encounter both simulated outages");
   assert.deepEqual(resumed, new Set(interrupted.keys()), "each interrupted download must resume at the missing byte");
   assert.equal(hashes("capture.mkv"), hashes("sample.m3u8"), "decoded video frames and audio samples must match the source");
@@ -69,12 +92,13 @@ try {
     ffmpeg("-i", "sample.m3u8", "-map", track === "video" ? "0:v:0" : "0:a:0", "-c", "copy",
       ...(track === "audio" ? ["-bsf:a", "aac_adtstoasc"] : []), "-f", "hls", "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", `${track}-init.mp4`,
       "-hls_time", "1", "-hls_list_size", "0", `${track}.m3u8`);
-    return { format_id: track, protocol: "m3u8", url: `${base}/${track}.m3u8`, ext: "mp4",
+    return { format_id: track, protocol: "m3u8", url: signed(track), ext: "mp4",
       vcodec: track === "video" ? "h264" : "none", acodec: track === "audio" ? "aac" : "none" };
   });
   interrupted.set("audio0.m4s", 0);
   interrupted.set("video3.m4s", 0);
   await capture({ formats }, "split.mkv");
+  for (const resource of ["sample.m3u8", "video.m3u8", "audio.m3u8", "audio-init.mp4", "video-init.mp4"]) assert.ok(seen.has(resource), resource);
   assert.deepEqual(resumed, new Set(interrupted.keys()));
   assert.equal(hashes("split.mkv"), hashes("video.m3u8", "audio.m3u8"));
   console.log("Muxed and separate HLS tracks survived HTTP outages and truncated segments with matching audio and video hashes");
