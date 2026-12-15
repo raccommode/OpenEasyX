@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { LiveCamCard, LiveCamFavoriteButton, LiveCamPerformerButton, LiveCamRecordButton, LiveCamUnavailable, LivePlayer, liveCamListUrl, liveCamPresetFromSearch, liveCamUrl, mergeLiveCamRefresh, shouldRecoverNativeLiveMediaError } from "./LiveCamPage";
+import { LiveCamCard, LiveCamFavoriteButton, LiveCamPerformerButton, LiveCamRecordButton, LiveCamSourceOptions, LiveCamUnavailable, LivePlayer, liveCamListUrl, liveCamPresetFromSearch, liveCamUrl, mergeLiveCamRefresh, shouldRecoverNativeLiveMediaError } from "./LiveCamPage";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -95,6 +95,41 @@ describe("Live Cam availability", () => {
     const pending = { ...previous, items: [], total: 0, providers: [{ ...previous.providers[0], count: 0, pending: true }], complete: false };
     expect(mergeLiveCamRefresh(previous, pending)).toMatchObject({ items: previous.items, total: 1 });
     expect(mergeLiveCamRefresh(previous, { ...pending, complete: true })).toMatchObject({ items: [], total: 0 });
-    expect(mergeLiveCamRefresh(null, pending)).toEqual(pending);
+    expect(mergeLiveCamRefresh(null, pending)).toMatchObject({ items: [], total: 0, providers: [{ count: undefined, pending: true }] });
+  });
+});
+
+describe("Live Cam source menu", () => {
+  const alpha = { id: "a", name: "Alpha", ok: true, count: 15 };
+  const beta = { id: "b", name: "Beta", ok: true, count: 25 };
+  const previous = { available: true, items: [], total: 40, page: 1, pageSize: 24, pages: 2, providers: [alpha, beta], complete: true };
+  const pending = { ...previous, total: 0, providers: previous.providers.map(provider => ({ ...provider, pending: true, count: 0 })), complete: false };
+  const menu = (result: ReturnType<typeof mergeLiveCamRefresh>) => renderToStaticMarkup(<LiveCamSourceOptions providers={result.providers} loading={!result.complete}/>);
+
+  it("retains counts across multiple pending snapshots and replaces only the completed source", () => {
+    const loading = mergeLiveCamRefresh(previous, pending);
+    expect(menu(loading)).toContain("All live sources (40)");
+    expect(menu(loading)).toContain("Beta (25)");
+    const partial = mergeLiveCamRefresh(loading, { ...pending, total: 6, providers: [pending.providers[1], { ...alpha, count: 6 }] });
+    expect(menu(partial)).toContain("All live sources (31)");
+    expect(menu(partial)).toContain("Alpha (6)");
+    expect(menu(partial)).toContain("Beta (25)");
+    expect(partial).toMatchObject({ total: 31, pages: 2 });
+  });
+
+  it("keeps the last known count through an error, then accepts a successful zero", () => {
+    const failed = mergeLiveCamRefresh(previous, { ...previous, total: 25, providers: [{ ...alpha, ok: false, count: 0, error: "timeout" }, beta] });
+    expect(menu(failed)).toContain("Alpha (15)");
+    expect(failed).toMatchObject({ total: 25, providers: [{ ok: false }, beta] });
+    const empty = mergeLiveCamRefresh(failed, { ...previous, total: 25, providers: [{ ...alpha, count: 0 }, beta] });
+    expect(menu(empty)).toContain("Alpha (0)");
+    expect(menu(mergeLiveCamRefresh(empty, pending))).toContain("Alpha (0)");
+  });
+
+  it("ignores the zero placeholders for sources outside a single-provider query", () => {
+    const single = { ...previous, total: 1, providers: [{ ...alpha, count: 1 }, { ...beta, count: 0 }] };
+    expect(menu(mergeLiveCamRefresh(previous, single, "a"))).toContain("Beta (25)");
+    expect(menu(mergeLiveCamRefresh(null, single, "a"))).toContain("Beta (—)");
+    expect(menu(mergeLiveCamRefresh(null, pending))).toContain("Alpha (loading…)");
   });
 });

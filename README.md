@@ -47,6 +47,8 @@ Under **Settings → Automation**, **Check for duplicate video clips** compares 
 
 Live creator favorites are saved locally immediately. Connected-provider synchronization runs in the background with a visible status, and pending changes survive restarts and retry during account synchronization. A provider outage or expired login does not discard a saved local favorite.
 
+The Live Cams source menu keeps the last known count for each provider while it refreshes or if a request fails. A successful response can replace that count with zero. Changing the search, gender or favorites filter starts a new set of counts.
+
 ## Performer accounts and rescanning
 
 Account URLs cannot be assigned to different performers without review. Adding an already linked Instagram account (including URL case, tracking parameters, or a trailing slash) shows the existing profile and offers **Review merge**. Choose which name to keep, then explicitly confirm. Sources, stored files, favorites, and playback history are retained; the other name becomes an alias. Existing conflicting links also appear on the performer profile. Active scans/downloads must finish before merging.

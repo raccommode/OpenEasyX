@@ -15,17 +15,35 @@ export type LiveCam = {
   providerId: string; providerName: string; favorite?: boolean; online?: boolean; performerId?: string; statusUnavailable?: boolean;
 };
 type LiveCamFavorite = Pick<LiveCam, "providerId" | "id" | "username" | "title" | "pageUrl" | "thumbnailUrl">;
-type Provider = { id: string; name: string; ok: boolean; count: number; pending?: boolean; error?: string; warning?: string };
+type Provider = { id: string; name: string; ok: boolean; count?: number; pending?: boolean; error?: string; warning?: string };
 type LiveCamResult = { available: boolean; reason?: string; items: LiveCam[]; total: number; page: number; pageSize: number; pages: number; providers: Provider[]; complete?: boolean };
 
-export function mergeLiveCamRefresh(previous: LiveCamResult | null, next: LiveCamResult): LiveCamResult {
-  if (!previous || next.complete) return next;
-  const pending = new Set(next.providers.filter((provider) => provider.pending).map((provider) => provider.id));
+export function mergeLiveCamRefresh(previous: LiveCamResult | null, next: LiveCamResult, providerId = ""): LiveCamResult {
+  // The API sends zero placeholders for pending, failed and unrequested sources.
+  // Carry only their counts forward. The new status still controls the grid.
+  const known = new Map(previous?.providers.map(provider => [provider.id, provider.count]));
+  const providers = next.providers.map(provider => {
+    const queried = !providerId || providerId === provider.id;
+    if (queried && provider.ok && !provider.pending && Number.isFinite(provider.count)) return provider;
+    return { ...provider, count: known.get(provider.id) };
+  });
+  if (!previous || next.complete) return { ...next, providers };
+  const pending = new Set(providers.filter((provider) => provider.pending).map((provider) => provider.id));
   const retained = previous.items.filter((cam) => pending.has(cam.providerId));
-  const total = next.total + previous.providers.filter((provider) => pending.has(provider.id)).reduce((sum, provider) => sum + provider.count, 0);
-  return { ...next, total, pages: Math.max(1, Math.ceil(total / next.pageSize)),
+  const total = next.total + providers.reduce((sum, provider) => sum + (provider.pending ? provider.count ?? 0 : 0), 0);
+  return { ...next, providers, total, pages: Math.max(1, Math.ceil(total / next.pageSize)),
     items: [...next.items, ...retained].sort((a, b) => Number(!b.statusUnavailable && b.online !== false) - Number(!a.statusUnavailable && a.online !== false) || (b.viewers ?? 0) - (a.viewers ?? 0)).slice(0, next.pageSize),
   };
+}
+
+export function LiveCamSourceOptions({ providers, loading }: { providers: Provider[]; loading: boolean }) {
+  const counts = providers.flatMap(provider => provider.count ?? []);
+  const all = counts.length ? counts.reduce((sum, count) => sum + count, 0).toLocaleString() + (counts.length < providers.length ? "+" : "")
+    : loading ? "loading…" : "—";
+  return <>
+    <option value="">All live sources ({all})</option>
+    {providers.map(provider => <option key={provider.id} value={provider.id}>{provider.name} ({provider.count?.toLocaleString() ?? (loading && provider.pending ? "loading…" : "—")})</option>)}
+  </>;
 }
 export type LiveCamPreset = { query?: string; providerId?: string; gender?: "female" | "male" | "couple" | "trans" | ""; favoritesOnly?: boolean; page?: number };
 
@@ -300,8 +318,7 @@ export function LiveCamPage({ preset, route, open }: { preset: LiveCamPreset; ro
   const [gender, setGender] = useState<LiveCamPreset["gender"]>(preset.gender ?? ""); const [favoritesOnly, setFavoritesOnly] = useState(Boolean(preset.favoritesOnly)); const [page, setPage] = useState(preset.page ?? 1);
   const [favorites, setFavorites] = useState<LiveCamFavorite[]>([]);
   const [loading, setLoading] = useState(true); const [refresh, setRefresh] = useState(0);
-  const lastQuery = useRef("");
-  const params = useMemo(() => new URLSearchParams({ page: String(page), pageSize: "24", search, providerId, gender: gender ?? "", favoritesOnly: favoritesOnly ? "1" : "" }), [page, search, providerId, gender, favoritesOnly]);
+  const lastQuery = useRef({ query: "", filters: "" });
   useEffect(() => {
     const syncFromLocation = () => {
       const next = liveCamPresetFromSearch(window.location.search, window.location.pathname);
@@ -318,50 +335,73 @@ export function LiveCamPage({ preset, route, open }: { preset: LiveCamPreset; ro
     return () => window.removeEventListener("easyx:live-favorites", loadFavorites);
   }, []);
   useEffect(() => {
-    const sameQuery = lastQuery.current === params.toString(); lastQuery.current = params.toString();
-    const controller = new AbortController(); let events: EventSource | undefined; let complete = false; const timer = window.setTimeout(() => {
-      setLoading(true); if (!sameQuery) setResult(null);
-      const fallback = () => void api<LiveCamResult>(`/api/live-cams?${params}`, { signal: controller.signal }).then(setResult).catch((reason) => {
-        if (reason instanceof DOMException && reason.name === "AbortError") return;
-        setResult({ available: false, reason: reason instanceof Error ? reason.message : String(reason), items: [], total: 0, page, pageSize: 24, pages: 1, providers: [] });
-      }).finally(() => setLoading(false));
-      if (!("EventSource" in window)) { fallback(); return; }
-      events = new EventSource(`/api/live-cams/events?${params}`);
-      events.onmessage = (event) => {
-        const next = JSON.parse(event.data) as Omit<LiveCamResult, "available">;
-        setResult((previous) => mergeLiveCamRefresh(sameQuery ? previous : null, { available: true, ...next }));
-        if (next.complete) { complete = true; setLoading(false); events?.close(); }
+    const controller = new AbortController();
+    let events: EventSource | undefined;
+    const closeEvents = () => { events?.close(); events = undefined; };
+    const timer = window.setTimeout(() => {
+      setLoading(true);
+      const query = new URLSearchParams({ page: String(page), pageSize: "24", search, providerId, gender: gender ?? "", favoritesOnly: favoritesOnly ? "1" : "" }).toString();
+      const filters = JSON.stringify([search.trim(), gender, favoritesOnly]);
+      if (lastQuery.current.query !== query) {
+        // Pages and single-source views share counts, but never reuse their room cards.
+        const keepCounts = lastQuery.current.filters === filters;
+        setResult(previous => {
+          if (!keepCounts || !previous) return null;
+          const providers = previous.providers.map(provider => ({ ...provider, pending: !providerId || provider.id === providerId }));
+          return { ...previous, available: true, complete: false, items: [], total: 0, page, pages: 1, providers };
+        });
+        lastQuery.current = { query, filters };
+      }
+      const receive = (next: Omit<LiveCamResult, "available">) => {
+        if (!controller.signal.aborted) setResult(previous => mergeLiveCamRefresh(previous, { available: true, ...next }, providerId));
       };
-      events.onerror = () => { events?.close(); if (!complete) fallback(); };
+      const fallback = () => void api<LiveCamResult>(`/api/live-cams?${query}`, { signal: controller.signal }).then(receive).catch((reason) => {
+        if (controller.signal.aborted) return;
+        setResult(previous => ({
+          available: false, reason: reason instanceof Error ? reason.message : String(reason),
+          items: [], total: 0, page, pageSize: 24, pages: 1, providers: previous?.providers ?? [],
+        }));
+      }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
+      if (!("EventSource" in window)) { fallback(); return; }
+      events = new EventSource(`/api/live-cams/events?${query}`);
+      events.onmessage = (event) => {
+        if (!events) return;
+        const next = JSON.parse(event.data) as Omit<LiveCamResult, "available">;
+        receive(next);
+        if (next.complete) { closeEvents(); setLoading(false); }
+      };
+      events.onerror = () => { if (events) { closeEvents(); fallback(); } };
     }, 180);
-    return () => { window.clearTimeout(timer); controller.abort(); events?.close(); };
-  }, [params, refresh]);
+    return () => { window.clearTimeout(timer); controller.abort(); closeEvents(); };
+  }, [refresh, search, gender, favoritesOnly, page, providerId]);
   useEffect(() => {
     if (loading) return;
     const timer = window.setInterval(() => { if (!document.hidden) setRefresh((value) => value + 1); }, 30_000);
     return () => window.clearInterval(timer);
   }, [loading]);
   const reset = (action: () => void) => { action(); setPage(1); };
-  const providers = result?.providers ?? []; const allCount = providers.filter((provider) => provider.ok && !provider.pending).reduce((sum, provider) => sum + provider.count, 0);
-  const loadedProviders = providers.filter((provider) => !provider.pending).length;
+  const providers = result?.providers ?? [];
+  const requested = providerId ? providers.filter(provider => provider.id === providerId) : providers;
+  const loadedProviders = requested.filter(provider => !provider.pending).length;
   const onlineFavorites = favoritesOnly ? result?.items.filter((cam) => cam.online !== false && !cam.statusUnavailable) ?? [] : [];
   const camGrid = (items: LiveCam[]) => <div className="live-grid">{items.map((cam) => <LiveCamCard cam={cam} open={open} key={`${cam.providerId}:${cam.id}`}/>)}</div>;
   return <section className="live-page">
     <div className="library-intro live-intro"><div><p>LIVE NOW</p><h2>Live Cam</h2><span>{favoritesOnly ? "Your favorite creators across all live providers" : "Public live rooms aggregated by your installed Open EasyX source plugins"}</span></div><button className="quiet" onClick={() => setRefresh((value) => value + 1)} disabled={loading}><RefreshCw className={loading ? "spin" : ""}/>Refresh</button></div>
-    {result?.available !== false && <div className="live-filters">
+    <div className="live-filters">
       <label><Search/><input ref={searchInput} defaultValue={search} onChange={(event) => { const value = event.currentTarget.value; window.clearTimeout(searchTimer.current); searchTimer.current = window.setTimeout(() => { setSearch(value); setPage(1); }, 300); }} placeholder="Search live cams or tags…"/></label>
-      <label><Radio/><select aria-label="Filter live provider" value={providerId} onChange={(event) => reset(() => setProviderId(event.target.value))}><option value="">All live sources ({allCount.toLocaleString()}{loading ? "+" : ""})</option>{providers.map((provider) => <option key={provider.id} value={provider.id}>{provider.name} ({provider.pending ? "loading…" : provider.count.toLocaleString()})</option>)}</select></label>
+      <label><Radio/><select aria-label="Filter live provider" value={providerId} onChange={(event) => reset(() => setProviderId(event.target.value))}><LiveCamSourceOptions providers={providers} loading={loading}/></select></label>
       <div className="live-genders"><button className={favoritesOnly ? "active favorite" : "favorite"} onClick={() => reset(() => setFavoritesOnly((value) => !value))}><Star fill={favoritesOnly ? "currentColor" : "none"}/>Favorites</button><button className={!gender ? "active" : ""} onClick={() => reset(() => setGender(""))}>All</button>{[["female", "Women"], ["male", "Men"], ["couple", "Couples"], ["trans", "Trans"]].map(([value, label]) => <button key={value} className={gender === value ? "active" : ""} onClick={() => reset(() => setGender(value as LiveCamPreset["gender"]))}>{label}</button>)}</div>
-    </div>}
+    </div>
 
     {loading && !result ? <div className="loading"><LoaderCircle className="spin"/>Loading live cams…</div>
       : result?.available === false ? <LiveCamUnavailable reason={result.reason ?? "No live-cam provider is available in Open EasyX."}/>
       : result && !result.providers.length ? <div className="live-unavailable compact"><span><Radio/></span><h2>No live-cam plugin installed</h2><small>Install a live provider such as Chaturbate Live from Plugins. It will appear here automatically.</small></div>
       : result?.items.length ? <>
-        <div className="live-summary"><b>{result.total.toLocaleString()}{loading ? "+" : ""} {favoritesOnly ? (result.total === 1 ? "favorite creator" : "favorite creators") : (result.total === 1 ? "live cam" : "live cams")}</b><span>{loading ? `Loading sources ${loadedProviders}/${result.providers.length}` : favoritesOnly ? `${onlineFavorites.length} live on this page` : `${result.providers.filter((provider) => provider.ok && provider.count > 0).length} active sources`}</span></div>
+        <div className="live-summary"><b>{result.total.toLocaleString()}{loading ? "+" : ""} {favoritesOnly ? (result.total === 1 ? "favorite creator" : "favorite creators") : (result.total === 1 ? "live cam" : "live cams")}</b><span>{loading ? `Loading sources ${loadedProviders}/${requested.length}` : favoritesOnly ? `${onlineFavorites.length} live on this page` : `${requested.filter(provider => provider.ok && (provider.count ?? 0) > 0).length} active sources`}</span></div>
         {camGrid(result.items)}
         {result.pages > 1 && <div className="pagination"><button disabled={page <= 1 || loading} onClick={() => setPage(page - 1)}>Previous</button><span>Page {page} of {result.pages}</span><button disabled={page >= result.pages || loading} onClick={() => setPage(page + 1)}>Next</button></div>}
-      </> : loading && result ? <div className="loading"><LoaderCircle className="spin"/>Loading sources {loadedProviders}/{result.providers.length}… {result.total.toLocaleString()} live cams found</div>
+      </> : loading && result ? <div className="loading"><LoaderCircle className="spin"/>Loading sources {loadedProviders}/{requested.length}… {result.total.toLocaleString()} live cams found</div>
+      : requested.some(provider => !provider.ok) ? <div className="live-unavailable compact"><span><Radio/></span><h2>Couldn’t refresh all live sources</h2><small>The source menu keeps the last known counts. Try refreshing again in a moment.</small></div>
       : <div className="live-unavailable compact"><span>{favoritesOnly ? <Star/> : <Radio/>}</span><h2>{favoritesOnly ? (favorites.length ? "No favorites match these filters" : "No favorite creators yet") : "No public cams are live"}</h2><small>{favoritesOnly ? (favorites.length ? "Try another source, search, or gender filter." : "Open a live stream and select Favorite creator to add it here, or connect your provider account in Plugins.") : "Try another source or filter. Installed providers are refreshed every 30 seconds."}</small></div>}
   </section>;
 }
