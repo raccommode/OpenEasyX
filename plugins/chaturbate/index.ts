@@ -379,7 +379,7 @@ export default definePlugin({
   async resolveDownload(context, item) {
     const maxHeight = Number(context.config.recordingMaxHeight ?? 0);
     if (!Number.isInteger(maxHeight) || maxHeight < 0) throw new Error("Maximum recording height must be 0 (best available) or a positive integer such as 720.");
-    const request = ytDlpDownload(item, context.config, { live: true, hls: true, forceIpv4: context.config.forceIpv4 !== false, maxHeight });
+    const request = ytDlpDownload(item, context.config, { live: true, hls: true, preserveTimestamps: true, forceIpv4: context.config.forceIpv4 !== false, maxHeight });
     request.args.unshift(...streamArgs, "--plugin-dirs", fileURLToPath(new URL("./yt-dlp/", import.meta.url)), "--use-postprocessor", "EasyXHls:when=before_dl");
     return request;
   },

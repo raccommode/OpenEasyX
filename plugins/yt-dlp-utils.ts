@@ -124,7 +124,7 @@ export function playlistCandidates(info: YtDlpEntry, sourceUrl: string, prefix: 
   return [...found.values()];
 }
 
-export function ytDlpDownload(item: MediaCandidate, config: Record<string, unknown>, options: { referer?: string; live?: boolean; hls?: boolean; impersonate?: string; forceIpv4?: boolean; maxHeight?: number } = {}): CommandDownloadRequest {
+export function ytDlpDownload(item: MediaCandidate, config: Record<string, unknown>, options: { referer?: string; live?: boolean; hls?: boolean; preserveTimestamps?: boolean; impersonate?: string; forceIpv4?: boolean; maxHeight?: number } = {}): CommandDownloadRequest {
   const extractorUrl = text(item.metadata?.extractorUrl) ?? item.pageUrl;
   if (!extractorUrl) throw new Error("The extractor did not provide a downloadable page URL");
   const height = options.live && options.maxHeight && Number.isInteger(options.maxHeight) && options.maxHeight > 0 ? `[height<=${options.maxHeight}]` : "";
@@ -158,8 +158,11 @@ export function ytDlpDownload(item: MediaCandidate, config: Record<string, unkno
       // yt-dlp's per-input options replace the general options for that input.
       args.push("--downloader-args", `ffmpeg_i:${inputOptions}`, "--downloader-args", `ffmpeg_i2:${inputOptions} -isync 0`);
     }
+    // Keep a missing interval on the affected track instead of letting FFmpeg
+    // shift all later packets forward. -isync requires -start_at_zero with -copyts.
+    const timing = options.preserveTimestamps ? ["-copyts", "-start_at_zero", "-fps_mode", "passthrough", "-avoid_negative_ts", "make_zero"] : [];
     // Each flushed cluster can be recovered without waiting for FFmpeg to write a final index.
-    args.push("--downloader-args", `ffmpeg_o:${liveCaptureArgs.join(" ")}`);
+    args.push("--downloader-args", `ffmpeg_o:${[...timing, ...liveCaptureArgs].join(" ")}`);
   } else {
     args.push("--merge-output-format", "mp4", "--remux-video", "mp4");
   }

@@ -33,6 +33,12 @@ const server = http.createServer((request, response) => {
   } else if (/^(?:sample(?:\.m3u8|[0-4]\.ts)|(?:audio|video)(?:\.m3u8|-init\.mp4|\d+\.m4s))$/.test(name)) {
     let file = fs.readFileSync(path.join(root, name));
     if (name.endsWith(".m3u8")) {
+      // While FFmpeg probes the first video fragments, the live window advances.
+      // Opening the audio playlist only after that probe loses the first two seconds.
+      if (name === "audio.m3u8" && seen.has("video0.m4s")) {
+        file = Buffer.from(file.toString().replace("#EXT-X-MEDIA-SEQUENCE:0", "#EXT-X-MEDIA-SEQUENCE:2")
+          .replace(/(?:#EXTINF:[^\n]+\naudio\d+\.m4s\n){2}/, ""));
+      }
       const body = file.toString()
         .replace(/URI="([^"]+)"/g, 'URI="$1?session=a%2Bb%3D"')
         .replace(/^([^#\s].+)$/gm, "http://127.0.0.1:" + server.address().port + "/$1?session=a%2Bb%3D");

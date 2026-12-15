@@ -4,6 +4,7 @@ import os
 import re
 import threading
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urljoin, urlsplit
 
@@ -25,6 +26,7 @@ class Relay(ThreadingHTTPServer):
         self.key = os.urandom(32)
         self.origins = {urlsplit(track["url"])[:2] for track in tracks}
         self.roots = {}
+        self.initial = {}
         self.resources = OrderedDict()
         self.lock = threading.Lock()
 
@@ -44,7 +46,24 @@ class Relay(ThreadingHTTPServer):
                     self.resources.popitem(last=False)
         return self.base + path
 
-    def playlist(self, body, base):
+    def snapshot(self, url):
+        try:
+            with self.client.stream("GET", url, accept_encoding="identity") as response:
+                if response.status_code not in (200, 206):
+                    return response.status_code, None
+                return 200, self.playlist(response, url)
+        except (RequestException, ValueError, OSError):
+            return 502, None
+
+    def playlist(self, response, base):
+        body = bytearray()
+        for chunk in response.iter_content():
+            body.extend(chunk)
+            if len(body) > 2 * 1024 * 1024:
+                raise ValueError("Oversized playlist")
+        if not body.startswith(b"#EXTM3U"):
+            raise ValueError("Invalid playlist")
+
         def local(uri):
             url = urljoin(base, uri)
             if urlsplit(url)[:2] not in self.origins:
@@ -70,11 +89,22 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # Do not log signed URLs or loopback tokens.
 
+    def send_playlist(self, body):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
         relay = self.server
         url = relay.roots.get(self.path) or relay.resources.get(self.path)
         if not url:
             return self.send_error(404)
+        initial = relay.initial.pop(url, None)
+        if initial is not None:
+            status, body = initial
+            return self.send_playlist(body) if status == 200 else self.send_error(status)
         headers = {"Range": self.headers["Range"]} if "Range" in self.headers else {}
         started = False
         try:
@@ -83,21 +113,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_error(response.status_code)
                 kind = response.headers.get("content-type", "application/octet-stream")
                 if self.path.endswith(".m3u8") or "mpegurl" in kind.lower():
-                    data = bytearray()
-                    for chunk in response.iter_content():
-                        data.extend(chunk)
-                        if len(data) > 2 * 1024 * 1024:
-                            return self.send_error(502)
-                    if not data.startswith(b"#EXTM3U"):
-                        return self.send_error(502)
-                    body = relay.playlist(data, url)
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
+                    body = relay.playlist(response, url)
                     started = True
-                    self.wfile.write(body)
-                    return
+                    return self.send_playlist(body)
                 self.send_response(response.status_code)
                 self.send_header("Content-Type", kind)
                 for key in ("Content-Length", "Content-Range", "Accept-Ranges"):
@@ -122,6 +140,13 @@ class EasyXHlsPP(PostProcessor):
         relay = Relay(self._downloader, tracks)
         threading.Thread(target=relay.serve_forever, daemon=True).start()
         self._downloader.add_close_hook(relay.close)
+        # FFmpeg probes video before opening audio. Read both live windows now
+        # so a slow first probe cannot advance the starting point of one track.
+        # Only the first GET uses the snapshot. All refreshes go to the edge.
+        if len(tracks) == 2:
+            urls = [track["url"] for track in tracks]
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                relay.initial.update(zip(urls, pool.map(relay.snapshot, urls)))
         for track in tracks:
             track["url"] = relay.register(track["url"], root=True)
         return [], info

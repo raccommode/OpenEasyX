@@ -63,6 +63,8 @@ To avoid re-encoding, keep **Settings → Live recording preset** on **Original 
 
 Chaturbate playback uses HTTP/2. For recordings, a temporary relay on the container's loopback interface fetches playlists, initialization data and segments for FFmpeg. It starts and stops with each recording and needs no exposed port. The Docker image includes the required yt-dlp and curl_cffi support. If you run from source, install `yt-dlp[default,curl-cffi]` and check that `yt-dlp --list-impersonate-targets` lists Firefox.
 
+For separate audio and video tracks, the recorder reads both initial playlists together and keeps the original packet timing across gaps. Missing content cannot be reconstructed, but later audio and video stay on the same timeline.
+
 **Use IPv4 for stream extraction** applies to extraction, playback and recording. Disable it on networks that require IPv6. If Activity reports HTTP 403, check that the public room plays on the same network. A 403 alone does not identify an account problem. When reporting errors, leave out cookies and signed stream URLs.
 
 ## Video player gestures and casting
