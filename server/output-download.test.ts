@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Database } from "./database.js";
 import { PluginManager } from "./plugin-manager.js";
 import { DownloadQueue } from "./downloader.js";
@@ -22,12 +22,13 @@ async function fixture(settings: Record<string, unknown> = {}) {
   const performer = db.upsertPerformer({ externalId: "alice", name: "Alice" }, "test.output");
   const source = db.addSource(performer.id, "test.output", { externalId: "source", label: "Example", domain: "example.test", profileUrl: "https://example.test/Alice" });
   const media = path.join(root, "media"); fs.mkdirSync(media);
-  const queue = new DownloadQueue(db, plugins, media); cleanup.push(() => queue.stop());
+  const log = vi.fn();
+  const queue = new DownloadQueue(db, plugins, media, log); cleanup.push(() => queue.stop());
   const add = (externalId: string, live = false) => {
     db.ingestItems(source, [{ externalId, filename: "original.mp4", mediaType: "video", title: "Recording", metadata: { live } }]);
     const item = db.listItems().find((entry) => entry.externalId === externalId)!; db.setItemStatus(item.id, "queued"); return item;
   };
-  return { root, db, plugins, performer, source, media, queue, add };
+  return { root, db, plugins, performer, source, media, queue, add, log };
 }
 async function complete(db: Database, id: string) {
   const deadline = Date.now() + 25_000;
@@ -39,6 +40,35 @@ async function complete(db: Database, id: string) {
 }
 
 describe("custom download output", () => {
+  it.each(["yt-dlp", "live-recorder", "non-live"])("reports expired HLS segments only once for live captures via %s", async (recorder) => {
+    const { root, db, plugins, queue, add, log } = await fixture({ recordingPreset: "source" });
+    const sample = path.join(root, "sample.mkv");
+    execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=10", "-t", "0.3", "-c:v", "libx264", sample]);
+    const script = `
+      require("node:fs").copyFileSync(process.argv[2], process.argv[1]);
+      process.stderr.write("[hls @ 0x123] skipping 2 segments ahe");
+      setTimeout(() => {
+        console.error("ad, expired from playlists");
+        console.error("[hls @ 0x456] skipping 1 segments ahead, expired from playlists");
+        process.stderr.write("frame=  120\\r".repeat(1000));
+        console.error("Opening https://example.test/segment?token=private-token");
+        if (process.argv[3] === "live-recorder") console.error("[live-recorder] stream problems: 3 segment(s) skipped, 2 failed request(s), 1 stalled capture(s)");
+      }, 20);`;
+    plugins.get("test.output").resolveDownload = async () => ({
+      kind: "command", command: process.execPath, args: ["-e", script, "{output}", sample, recorder],
+      liveCaptureContainer: "matroska", filename: "live.mp4",
+    });
+    const item = add("one", recorder !== "non-live"); queue.start(); await complete(db, item.id); queue.stop();
+    const warnings = log.mock.calls.filter(([level]) => level === "warn");
+    if (recorder === "non-live") expect(warnings).toHaveLength(0);
+    else {
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toMatchObject(["warn", "download", expect.any(String), { itemId: item.id, skippedSegments: 3 }]);
+      if (recorder === "live-recorder") expect(warnings[0][3]).toMatchObject({ failedRequests: 2, stalledCaptures: 1 });
+    }
+    expect(JSON.stringify(log.mock.calls)).not.toContain("private-token");
+  });
+
   it("preserves captured parts when finalization fails after a manual stop", async () => {
     const { root, db, plugins, source, queue, add } = await fixture();
     const script = "const fs=require('node:fs'),path=require('node:path'),output=process.argv[1],parts=path.join(path.dirname(output),'live-parts');fs.mkdirSync(parts);fs.writeFileSync(path.join(parts,'part-001.ts'),'captured');process.on('SIGINT',()=>{fs.writeFileSync(output,'broken');process.exit(1)});setInterval(()=>{},1000)";

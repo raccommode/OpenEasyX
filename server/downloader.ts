@@ -31,6 +31,7 @@ export function recordingConfig(config: Record<string, unknown>, source: Pick<So
 type ActiveDownload = {
   /** Live recording of a performer with this priority; preempted when a higher one has to wait for a slot. */
   live?: boolean; priority?: number; startedAt?: number; preempted?: boolean; child?: ChildProcess; abort?: AbortController; paused: boolean; encoding?: boolean; matching?: boolean; action?: "stop" | "cancel" | "delete";
+  expiredSegments?: number;
   /** Set while the application shuts down: the item is finished or recovered on the next start. */
   shuttingDown?: boolean; escalation?: NodeJS.Timeout; recoverableCapture?: boolean };
 
@@ -352,8 +353,10 @@ export class DownloadQueue {
           }
         }
         if (!fs.existsSync(temporary) || fs.statSync(temporary).size === 0) throw new Error("Extractor completed without producing a media file");
+        // The built-in recorder already includes FFmpeg's skipped segments in its summary.
         const problems = /\[live-recorder\] stream problems: (\d+) segment\(s\) skipped, (\d+) failed request\(s\)(?:, (\d+) stalled capture\(s\))?/.exec(commandOutput);
         if (problems) this.writeLog?.("warn", "download", "Live stream encountered capture interruptions", { itemId: item.id, title: item.title, skippedSegments: Number(problems[1]), failedRequests: Number(problems[2]), stalledCaptures: Number(problems[3] ?? 0) });
+        else if (control.expiredSegments) this.writeLog?.("warn", "download", "FFmpeg skipped expired live segments", { itemId: item.id, skippedSegments: control.expiredSegments });
         reportProgress(0.99, fs.statSync(temporary).size, true);
         checksum = await this.hashFile(temporary);
       } else {
@@ -774,6 +777,14 @@ export class DownloadQueue {
         if (Number.isFinite(downloadedBytes) && downloadedBytes > 0) reportProgress(expectedBytes > 0 ? downloadedBytes / expectedBytes : undefined, downloadedBytes);
       };
       child.stdout.on("data", remember); child.stderr.on("data", remember);
+      if (control.live && !control.encoding) {
+        // yt-dlp forwards FFmpeg warnings on stderr even on success. Keep just the
+        // count as the bounded output tail rolls past the warnings and signed URLs.
+        createInterface({ input: child.stderr }).on("line", (line) => {
+          const expired = /skipping (\d+) segments? ahead, expired from playlists?/i.exec(line);
+          if (expired) control.expiredSegments = (control.expiredSegments ?? 0) + Number(expired[1]);
+        });
+      }
       const stallSeconds = Number(process.env.EASYX_LIVE_STALL_SECONDS);
       const stallMs = (Number.isFinite(stallSeconds) && stallSeconds > 0 ? stallSeconds : 60) * 1000;
       let lastBytes = 0, lastGrowth = Date.now(), stallSignalled = false, captureOpened = false;

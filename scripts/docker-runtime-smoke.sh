@@ -25,6 +25,7 @@ for attempt in {1..20}; do
   sleep 1
 done
 
+docker exec --user 99:100 "$container" python3 plugins/chaturbate/test_hls.py
 docker exec --user 99:100 "$container" node --import tsx plugins/chaturbate/recording-smoke.mjs
 
 # The dependency overrides must preserve the imports used by the authentication helper.

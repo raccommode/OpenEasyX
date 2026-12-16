@@ -16,6 +16,7 @@ const failures = new Map([["sample1.ts", 0], ["sample3.ts", 0]]);
 const interrupted = new Map([["sample0.ts", 0], ["sample2.ts", 0]]);
 const resumed = new Set();
 const seen = new Set();
+let rolling;
 const server = http.createServer((request, response) => {
   const [name, query] = request.url.slice(1).split("?");
   response.setHeader("Connection", "close");
@@ -33,9 +34,18 @@ const server = http.createServer((request, response) => {
   } else if (/^(?:sample(?:\.m3u8|[0-4]\.ts)|(?:audio|video)(?:\.m3u8|-init\.mp4|\d+\.m4s))$/.test(name)) {
     let file = fs.readFileSync(path.join(root, name));
     if (name.endsWith(".m3u8")) {
-      // While FFmpeg probes the first video fragments, the live window advances.
-      // Opening the audio playlist only after that probe loses the first two seconds.
-      if (name === "audio.m3u8" && seen.has("video0.m4s")) {
+      if (rolling) {
+        // A slow first fragment leaves FFmpeg probing while two short windows
+        // roll past. The origin still serves every previously advertised URL.
+        const refresh = rolling.get(name) ?? 0;
+        rolling.set(name, refresh + 1);
+        const [header, ...segments] = file.toString().split("#EXTINF:");
+        const [start, end] = [[0, 3], [2, 4], [3, undefined]][Math.min(refresh, 2)];
+        file = Buffer.from(header.replace("#EXT-X-MEDIA-SEQUENCE:0", "#EXT-X-MEDIA-SEQUENCE:" + start)
+          + segments.slice(start, end)
+            .map(segment => '#EXT-X-PART:DURATION=0.25,URI="part.m4s"\n#EXTINF:' + segment).join(""));
+      } else if (name === "audio.m3u8" && seen.has("video0.m4s")) {
+        // Opening audio only after the video probe loses the first two seconds.
         file = Buffer.from(file.toString().replace("#EXT-X-MEDIA-SEQUENCE:0", "#EXT-X-MEDIA-SEQUENCE:2")
           .replace(/(?:#EXTINF:[^\n]+\naudio\d+\.m4s\n){2}/, ""));
       }
@@ -43,6 +53,11 @@ const server = http.createServer((request, response) => {
         .replace(/URI="([^"]+)"/g, 'URI="$1?session=a%2Bb%3D"')
         .replace(/^([^#\s].+)$/gm, "http://127.0.0.1:" + server.address().port + "/$1?session=a%2Bb%3D");
       file = Buffer.from(body);
+    }
+    if (rolling && name.endsWith("-init.mp4")) rolling.set(name, (rolling.get(name) ?? 0) + 1);
+    if (rolling && name === "video0.m4s") {
+      setTimeout(() => response.end(file), 1600);
+      return;
     }
     response.setHeader("Accept-Ranges", "bytes");
     if (interrupted.get(name) === 0) {
@@ -107,7 +122,15 @@ try {
   for (const resource of ["sample.m3u8", "video.m3u8", "audio.m3u8", "audio-init.mp4", "video-init.mp4"]) assert.ok(seen.has(resource), resource);
   assert.deepEqual(resumed, new Set(interrupted.keys()));
   assert.equal(hashes("split.mkv"), hashes("video.m3u8", "audio.m3u8"));
-  console.log("Muxed and separate HLS tracks survived HTTP outages and truncated segments with matching audio and video hashes");
+  rolling = new Map();
+  await capture({ formats }, "rolling.mkv");
+  ffmpeg("-i", "rolling.mkv", "-c", "copy", "-movflags", "+faststart", "original.mp4");
+  assert.equal(hashes("original.mp4"), hashes("video.m3u8", "audio.m3u8"), "window advances must not drop frames or samples");
+  for (const track of ["audio", "video"]) {
+    assert.equal(rolling.get(track + ".m3u8"), 3, "both playlists must reach the last window");
+    assert.equal(rolling.get(track + "-init.mp4"), 1, "unchanged init files should be fetched once");
+  }
+  console.log("Muxed and separate HLS tracks survived HTTP outages, truncated segments and slow live playlist advances with matching audio and video hashes");
 } finally {
   server.closeAllConnections();
   server.close();

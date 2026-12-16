@@ -3,6 +3,7 @@ import hashlib
 import os
 import re
 import threading
+import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,6 +12,36 @@ from urllib.parse import urljoin, urlsplit
 from curl_cffi.requests import Session
 from curl_cffi.requests.exceptions import RequestException
 from yt_dlp.postprocessor.common import PostProcessor
+
+
+SEQUENCE = re.compile(rb"(?m)^#EXT-X-MEDIA-SEQUENCE:(\d{1,20})$")
+INIT = re.compile(rb'(?m)^#EXT-X-MAP:URI="([^"]+)"\n')
+SEGMENT = re.compile(rb"(?m)^(?:#EXT-X-PROGRAM-DATE-TIME:[^\n]*\n)?#EXTINF:[^\n]*\n[^#\n][^\n]*\n")
+
+
+def extend_window(previous, current):
+    """Give FFmpeg time to open segments that just left a short live playlist."""
+    # Only join contiguous full fragments of the same fMP4 rendition. Keep
+    # the latest signed URLs for overlapping entries and never replay LL parts.
+    if any(tag in previous or tag in current for tag in (
+        b"#EXT-X-DISCONTINUITY", b"#EXT-X-KEY", b"#EXT-X-BYTERANGE", b"#EXT-X-GAP", b"#EXT-X-SKIP",
+    )):
+        return current
+    old, new = SEQUENCE.search(previous), SEQUENCE.search(current)
+    init = INIT.search(current)
+    if not old or not new or not init or init.start() < new.end():
+        return current
+    if INIT.findall(previous) != [init[1]] or current.count(b"#EXT-X-MAP:") != 1:
+        return current
+    entries = SEGMENT.findall(previous)
+    advance = int(new[1]) - int(old[1])
+    if not 0 < advance <= len(entries) or previous.count(b"#EXTINF:") != len(entries):
+        return current
+    # Bound history even on an hours-long recording. These are references,
+    # so a fragment the origin no longer serves still uses normal HTTP retries.
+    keep = entries[max(0, advance - 12):advance]
+    prefix = SEQUENCE.sub(b"#EXT-X-MEDIA-SEQUENCE:%d" % (int(new[1]) - len(keep)), current[:init.end()])
+    return prefix + b"".join(keep) + current[init.end():]
 
 
 class Relay(ThreadingHTTPServer):
@@ -27,6 +58,10 @@ class Relay(ThreadingHTTPServer):
         self.origins = {urlsplit(track["url"])[:2] for track in tracks}
         self.roots = {}
         self.initial = {}
+        self.latest = {}
+        self.init_paths = {}
+        self.init_cache = OrderedDict()
+        self.stopping = threading.Event()
         self.resources = OrderedDict()
         self.lock = threading.Lock()
 
@@ -55,6 +90,25 @@ class Relay(ThreadingHTTPServer):
         except (RequestException, ValueError, OSError):
             return 502, None
 
+    def follow(self, url, body):
+        # Poll each rendition independently of FFmpeg's probes and media GETs.
+        # A slow request on either input can otherwise cost an entire live window.
+        target = re.search(rb"(?m)^#EXT-X-TARGETDURATION:(\d{1,4})$", body)
+        interval = max(0.5, int(target[1]) / 2) if target else 1
+        delay = interval
+        while not self.stopping.wait(delay):
+            start = time.monotonic()
+            status, update = self.snapshot(url)
+            delay = max(0.25, interval - (time.monotonic() - start))
+            if status == 200:
+                body = extend_window(body, update)
+                self.latest[url] = (200, body)
+                if b"#EXT-X-ENDLIST" in update:
+                    return
+            elif status in (401, 403, 404, 410):
+                self.latest[url] = (status, None)
+                return
+
     def playlist(self, response, base):
         body = bytearray()
         for chunk in response.iter_content():
@@ -75,9 +129,15 @@ class Relay(ThreadingHTTPServer):
                 return re.sub(r'URI="([^"]+)"', lambda m: f'URI="{local(m[1])}"', line)
             return local(line.strip()) if line.strip() else ""
 
-        return ("\n".join(map(rewrite, body.decode("utf-8-sig").splitlines())) + "\n").encode()
+        result = ("\n".join(map(rewrite, body.decode("utf-8-sig").splitlines())) + "\n").encode()
+        if base in self.roots.values():
+            init = INIT.search(result)
+            if init:
+                self.init_paths[base] = urlsplit(init[1].decode()).path
+        return result
 
     def close(self):
+        self.stopping.set()
         self.shutdown()
         self.server_close()
         self.client.close()
@@ -96,16 +156,30 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def media_headers(self, status, fields):
+        self.send_response(status)
+        for key, value in fields.items():
+            self.send_header(key, value)
+        if "Content-Length" not in fields:
+            self.send_header("Connection", "close")
+        self.end_headers()
+
     def do_GET(self):
         relay = self.server
         url = relay.roots.get(self.path) or relay.resources.get(self.path)
         if not url:
             return self.send_error(404)
-        initial = relay.initial.pop(url, None)
-        if initial is not None:
-            status, body = initial
+        snapshot = relay.initial.pop(url, None) or relay.latest.get(url)
+        if snapshot is not None:
+            status, body = snapshot
             return self.send_playlist(body) if status == 200 else self.send_error(status)
         headers = {"Range": self.headers["Range"]} if "Range" in self.headers else {}
+        cache_key = (self.path, headers.get("Range"))
+        cached = relay.init_cache.get(cache_key)
+        if cached:
+            status, fields, data = cached
+            self.media_headers(status, fields)
+            return self.wfile.write(data)
         started = False
         try:
             with relay.client.stream("GET", url, headers=headers, accept_encoding="identity") as response:
@@ -116,17 +190,24 @@ class Handler(BaseHTTPRequestHandler):
                     body = relay.playlist(response, url)
                     started = True
                     return self.send_playlist(body)
-                self.send_response(response.status_code)
-                self.send_header("Content-Type", kind)
+                fields = {"Content-Type": kind}
                 for key in ("Content-Length", "Content-Range", "Accept-Ranges"):
                     if key in response.headers:
-                        self.send_header(key, response.headers[key])
-                if "Content-Length" not in response.headers:
-                    self.send_header("Connection", "close")
-                self.end_headers()
+                        fields[key] = response.headers[key]
+                self.media_headers(response.status_code, fields)
                 started = True
+                # FFmpeg reopens the same init file on every playlist refresh.
+                length = int(fields.get("Content-Length", "0"))
+                data = bytearray() if self.path in relay.init_paths.values() and 0 < length <= 512 * 1024 else None
                 for chunk in response.iter_content():
                     self.wfile.write(chunk)
+                    if data is not None:
+                        data.extend(chunk)
+                if data is not None and len(data) == length:
+                    with relay.lock:
+                        relay.init_cache[cache_key] = (response.status_code, fields, data)
+                        if len(relay.init_cache) > 4:
+                            relay.init_cache.popitem(last=False)
         except (RequestException, ValueError, OSError):
             # A truncated segment must stay truncated so FFmpeg can resume it.
             self.close_connection = True
@@ -142,11 +223,15 @@ class EasyXHlsPP(PostProcessor):
         self._downloader.add_close_hook(relay.close)
         # FFmpeg probes video before opening audio. Read both live windows now
         # so a slow first probe cannot advance the starting point of one track.
-        # Only the first GET uses the snapshot. All refreshes go to the edge.
-        if len(tracks) == 2:
-            urls = [track["url"] for track in tracks]
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                relay.initial.update(zip(urls, pool.map(relay.snapshot, urls)))
+        # Only the first GET uses the snapshot, even when the window advances.
+        urls = [track["url"] for track in tracks]
         for track in tracks:
             track["url"] = relay.register(track["url"], root=True)
+        if len(tracks) == 2:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                relay.initial.update(zip(urls, pool.map(relay.snapshot, urls)))
+            for url, (status, body) in relay.initial.items():
+                if status == 200 and b"#EXT-X-ENDLIST" not in body and INIT.search(body) and SEQUENCE.search(body):
+                    relay.latest[url] = (status, body)
+                    threading.Thread(target=relay.follow, args=(url, body), daemon=True).start()
         return [], info
