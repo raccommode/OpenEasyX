@@ -237,8 +237,16 @@ export class LiveCamService {
       const performers = this.db.listPerformers();
       const normalized = cams.filter((cam) => pluginMatchesSource(entry.manifest, cam.pageUrl))
         .map((cam) => this.linkPerformer({ ...cam, providerId: entry.manifest.id, providerName: entry.manifest.name, favorite: this.db.isLiveCamFavorite(entry.manifest.id, cam.username) }, performers));
-      // A rendered favorite may itself come from a cache or an offline placeholder.
-      if (!favoritesOnly && epoch === this.favoriteEpoch.get(entry.manifest.id)) for (const cam of normalized) this.recentCams.set(`${entry.manifest.id}:${cam.id.toLowerCase()}`, { cam, expiresAt: Date.now() + 120_000 });
+      // A rendered favorite may itself come from a cache or an offline placeholder;
+      // only cache confirmed online favorites for direct room opens.
+      if (epoch === this.favoriteEpoch.get(entry.manifest.id)) {
+        const recentExpiry = Date.now() + (favoritesOnly ? 60_000 : 120_000);
+        for (const cam of normalized) {
+          if (!favoritesOnly || (cam.online !== false && !cam.statusUnavailable)) {
+            this.recentCams.set(`${entry.manifest.id}:${cam.id.toLowerCase()}`, { cam, expiresAt: recentExpiry });
+          }
+        }
+      }
       return {
         items: normalized,
         total,
@@ -307,10 +315,26 @@ export class LiveCamService {
     if (!entry) throw Object.assign(new Error("The selected live-cam plugin is not installed"), { statusCode: 404 });
     const cached = this.recentCams.get(`${providerId}:${camId.toLowerCase()}`);
     if (cached && cached.expiresAt > Date.now()) return this.linkPerformer({ ...cached.cam, favorite: this.db.isLiveCamFavorite(providerId, cached.cam.username) });
+    const snapshot = this.favoriteSnapshots.get(providerId);
+    if (snapshot && snapshot.expiresAt > Date.now()) {
+      const needle = camId.toLowerCase();
+      const match = snapshot.snapshot.cams.find((cam) => cam.id.toLowerCase() === needle || cam.username.toLowerCase() === needle);
+      if (match && match.online !== false && !match.statusUnavailable) {
+        return this.linkPerformer({ ...match, providerId, providerName: entry.manifest.name, favorite: this.db.isLiveCamFavorite(providerId, match.username) });
+      }
+    }
     const plugin = this.plugins.get(providerId);
     const saved = this.db.listLiveCamFavorites(providerId).find((cam) => cam.camId.toLowerCase() === camId.toLowerCase() || cam.username.toLowerCase() === camId.toLowerCase());
     if (plugin.getLiveCam && saved) {
-      const cam = await plugin.getLiveCam(this.plugins.context(providerId), { ...saved, id: saved.camId });
+      let cam: LiveCam;
+      try {
+        cam = await plugin.getLiveCam(this.plugins.context(providerId), { ...saved, id: saved.camId });
+      } catch (error) {
+        if (typeof (error as { statusCode?: unknown })?.statusCode === "number") throw error;
+        const message = error instanceof Error ? error.message : String(error);
+        const statusCode = /429|limiting requests/i.test(message) ? 429 : 502;
+        throw Object.assign(error instanceof Error ? error : new Error(message), { statusCode });
+      }
       if (cam.online === false) throw Object.assign(new Error("This cam is no longer live"), { statusCode: 404 });
       return this.linkPerformer({ ...cam, providerId, providerName: entry.manifest.name, favorite: true });
     }
