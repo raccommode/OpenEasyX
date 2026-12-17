@@ -607,4 +607,26 @@ describe("Open EasyX live cams", () => {
     const completed = iterator.next(); release();
     await expect(completed).resolves.toMatchObject({ value: { total: 1, complete: true, items: [{ username: "alice" }], providers: [{ count: 1 }] } });
   });
+
+  it("reuses a fresh online favorite snapshot on direct room open and maps rate-limit errors to HTTP 429", async () => {
+    const { database, plugins, service } = await fixture(); plugins.install("test.live");
+    const plugin = plugins.get("test.live");
+    const lookup = vi.fn(async () => { throw new Error("Chaturbate is temporarily limiting requests (HTTP 429 or network timeout)."); });
+    plugin.getLiveCam = lookup;
+    plugin.listFollowedLiveCams = async () => ({
+      authoritative: true,
+      cams: [
+        { id: "alice", username: "alice", pageUrl: "https://live.test/alice", viewers: 99, online: true },
+        { id: "bob", username: "bob", pageUrl: "https://live.test/bob", viewers: 0, online: false },
+      ],
+    });
+    await service.syncFavorites("test.live");
+    await expect(service.get("test.live", "alice")).resolves.toMatchObject({ username: "alice", online: true, viewers: 99, favorite: true });
+    expect(lookup).not.toHaveBeenCalled();
+
+    // An offline favorite still queries getLiveCam, and upstream 429 surfaces as 429 rather than 500.
+    await expect(service.get("test.live", "bob")).rejects.toMatchObject({ statusCode: 429 });
+    expect(lookup).toHaveBeenCalledTimes(1);
+    database.close();
+  });
 });

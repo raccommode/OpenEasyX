@@ -230,4 +230,90 @@ describe("Chaturbate plugin", () => {
       await expect(chaturbate.getLiveCam!(context, cam)).resolves.toMatchObject({ online: true });
     } finally { vi.useRealTimers(); }
   });
+
+  it("reuses cached offline followed creators while refreshing online rooms on each sync", async () => {
+    vi.useFakeTimers({ now: 0 });
+    try {
+      let aliceOnline = true;
+      let bobOnline = false;
+      const fetchMock = vi.fn(async (input: string | URL | Request) => {
+        const url = new URL(String(input));
+        if (url.pathname.includes("chatvideocontext")) return Response.json({ following: false });
+        if (url.pathname.includes("/follow/") || url.pathname === "/bob/") return new Response("", { status: 200 });
+        if (url.searchParams.has("offline")) {
+          const rooms = [
+            ...(!aliceOnline ? [{ username: "alice", current_show: "offline", is_following: true }] : []),
+            ...(!bobOnline ? [{ username: "bob", current_show: "offline", is_following: true }] : []),
+          ];
+          return Response.json({ rooms, total_count: rooms.length });
+        }
+        const rooms = [
+          ...(aliceOnline ? [{ username: "alice", current_show: "public", num_users: 40, is_following: true }] : []),
+          ...(bobOnline ? [{ username: "bob", current_show: "public", num_users: 25, is_following: true }] : []),
+        ];
+        return Response.json({ rooms, total_count: rooms.length });
+      });
+      const context = accountContext(fetchMock as typeof fetch);
+
+      const first = await chaturbate.listFollowedLiveCams!(context);
+      expect(first).toMatchObject({ authoritative: true, cams: [{ username: "alice", online: true }, { username: "bob", online: false }] });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      // Next sync within 30 minutes refreshes online rooms only (1 request), preserving transitions.
+      aliceOnline = false;
+      bobOnline = true;
+      await vi.advanceTimersByTimeAsync(60_000);
+      const second = await chaturbate.listFollowedLiveCams!(context);
+      expect(second.authoritative).toBe(true);
+      expect(second.cams).toEqual(expect.arrayContaining([
+        expect.objectContaining({ username: "bob", online: true, viewers: 25 }),
+        expect.objectContaining({ username: "alice", online: false, viewers: 0 }),
+      ]));
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+
+      // Unfollowing updates the cached offline roster in-place.
+      bobOnline = false;
+      await chaturbate.setLiveCamFavorite!(context, { id: "bob", username: "bob", pageUrl: "https://chaturbate.com/bob/" }, false);
+      const afterUnfollow = await chaturbate.listFollowedLiveCams!(context);
+      expect(afterUnfollow.authoritative).toBe(true);
+      expect(afterUnfollow.cams.map((cam) => cam.username)).toEqual(["alice"]);
+
+      // After 30 minutes, offline pages are fetched again.
+      await vi.advanceTimersByTimeAsync(30 * 60_000 + 1);
+      const callsBefore = fetchMock.mock.calls.length;
+      await chaturbate.listFollowedLiveCams!(context);
+      expect(fetchMock.mock.calls.slice(callsBefore).some((call) => String(call[0]).includes("offline=true"))).toBe(true);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("backs off offline followed pagination after HTTP 429 so online refreshes recover without re-bursting", async () => {
+    vi.useFakeTimers({ now: 0 });
+    try {
+      const fetchMock = vi.fn(async (input: string | URL | Request) => {
+        const url = new URL(String(input));
+        if (!url.searchParams.has("offline")) {
+          return Response.json({ rooms: [{ username: "live_one", current_show: "public", num_users: 100, is_following: true }], total_count: 1 });
+        }
+        const offset = Number(url.searchParams.get("offset"));
+        if (offset === 0) return Response.json({ rooms: [{ username: "off_one", is_following: true }], total_count: 200 });
+        return new Response("", { status: 429 });
+      });
+      const context = accountContext(fetchMock as typeof fetch);
+
+      // First sync gets online page + offline page 0, then hits 429 on page 1.
+      const first = await chaturbate.listFollowedLiveCams!(context);
+      expect(first.authoritative).toBe(false);
+      expect(first.skippedReason).toContain("HTTP 429");
+      expect(first.cams).toEqual(expect.arrayContaining([expect.objectContaining({ username: "live_one", online: true })]));
+      const offlineCallsAfterFirst = fetchMock.mock.calls.filter((call) => String(call[0]).includes("offline=true")).length;
+      expect(offlineCallsAfterFirst).toBe(2);
+
+      // Once the 120s global cooldown passes, refreshes only fetch the online list during the 15-minute offline backoff.
+      await vi.advanceTimersByTimeAsync(120_001);
+      const second = await chaturbate.listFollowedLiveCams!(context);
+      expect(second.authoritative).toBe(false);
+      expect(second.cams).toEqual([expect.objectContaining({ username: "live_one", online: true, viewers: 100 })]);
+      expect(fetchMock.mock.calls.filter((call) => String(call[0]).includes("offline=true")).length).toBe(offlineCallsAfterFirst);
+    } finally { vi.useRealTimers(); }
+  });
 });
