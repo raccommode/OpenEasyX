@@ -187,6 +187,12 @@ export type LiveCamPage = {
 
 export type LiveCamFavoriteSnapshot = {
   cams: Array<LiveCam & { online: boolean }>;
+  /** Time the online list was confirmed, even if the offline import is incomplete. */
+  onlineCheckedAt?: number;
+  /** Provider deadline for retrying a failed online refresh, in epoch milliseconds. */
+  retryAt?: number;
+  /** Only the online entries were refreshed. Do not reconcile removals from cached membership. */
+  cachedRoster?: boolean;
   authoritative: boolean;
   skippedReason?: string;
 };

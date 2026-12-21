@@ -22,6 +22,16 @@ function fixture() {
 }
 
 describe("Locally stored live performer portraits", () => {
+  it("defers offline Chaturbate lookups until the room is live", async () => {
+    const { db, performer, request, images, cam } = fixture();
+    await images.ensure("org.easyx.chaturbate", { ...cam, online: false }, performer);
+    expect(request).not.toHaveBeenCalled();
+    await images.ensure("org.easyx.chaturbate", { ...cam, online: true, thumbnailUrl: "https://images.test/alice.png" }, performer);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0][0]).toBe("https://images.test/alice.png");
+    db.close();
+  });
+
   it("fetches and decodes a provider portrait once and persists it across restarts", async () => {
     const { db, performer, request, directory, images, cam } = fixture();
     await Promise.all([images.ensure("test", cam, performer), images.ensure("test", cam, performer)]);

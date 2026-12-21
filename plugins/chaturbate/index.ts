@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { definePlugin, type LiveCam, type LiveCamFavoriteSnapshot, type LiveCamPage, type MediaCandidate, type PluginContext } from "../../packages/plugin-sdk/index.js";
 import { configuredArgs, liveStreamFromInfo, runYtDlpJson, testYtDlp, ytDlpDownload } from "../yt-dlp-utils.js";
@@ -26,6 +27,13 @@ async function liveInfo(context: PluginContext, pageUrl: string) {
 const OFFLINE = ["offline", "not currently broadcasting", "room is currently away", "performer is currently away", "hidden session in progress", "room is currently in a private show", "room is password protected", "no videos found", "not live"];
 const FOLLOW_PAGE_SIZE = 90;
 const MAX_FOLLOWED_CAMS = 5_000;
+const OFFLINE_REFRESH_MS = 30 * 60_000;
+const OFFLINE_BACKOFF_MS = 15 * 60_000;
+type Followed = LiveCam & { online: boolean };
+type FollowState = {
+  session: string; roster: Map<string, Followed>; expiresAt: number; retryAt: number; revision: number;
+};
+const follows = new WeakMap<typeof fetch, FollowState>();
 const verifiedAccountSessions = new Set<string>();
 let liveSearchCache: { key: string; expiresAt: number; cams: LiveCam[] } | undefined;
 
@@ -104,9 +112,16 @@ function strictTotal(value: unknown): number | undefined {
   return undefined;
 }
 
+function sessionFingerprint(cookies: Map<string, string>) {
+  return createHash("sha256").update(cookies.get("sessionid") ?? "").digest("hex");
+}
+
 async function validateAccountSession(context: PluginContext, cookies: Map<string, string>, force = false): Promise<void> {
-  const fingerprint = createHash("sha256").update(cookies.get("sessionid") ?? "").digest("hex");
-  if (force) verifiedAccountSessions.delete(fingerprint);
+  const fingerprint = sessionFingerprint(cookies);
+  if (force) {
+    verifiedAccountSessions.delete(fingerprint);
+    follows.delete(context.fetch);
+  }
   if (verifiedAccountSessions.has(fingerprint)) return;
   const validation = await chaturbateRequest(context, "https://chaturbate.com/api/ts/chatmessages/pm_users/?offset=0", {
     headers: accountHeaders(cookies), redirect: "manual", signal: requestSignal(context),
@@ -116,13 +131,63 @@ async function validateAccountSession(context: PluginContext, cookies: Map<strin
   verifiedAccountSessions.add(fingerprint);
 }
 
-function followedCam(room: Record<string, unknown>, offline: boolean): (LiveCam & { online: boolean }) | undefined {
+function followedCam(room: Record<string, unknown>, offline: boolean): Followed | undefined {
+  // Keep non-public shows in the roster without treating them as playable.
+  const online = !offline && (text(room.current_show) ?? text(room.room_status) ?? text(room.label) ?? "public").toLowerCase() === "public";
   const cam = chaturbateLiveCam({ ...room, current_show: "public" });
   if (!cam) return undefined;
   const suppliedThumbnail = text(room.img) ?? text(room.thumbnail) ?? text(room.thumbnail_url);
-  return offline && !suppliedThumbnail
+  return !online && !suppliedThumbnail
     ? { ...cam, thumbnailUrl: undefined, viewers: 0, online: false }
-    : { ...cam, viewers: offline ? 0 : cam.viewers, online: !offline };
+    : { ...cam, viewers: online ? cam.viewers : 0, online };
+}
+
+async function loadFollowed(context: PluginContext, cookies: Map<string, string>, offline: boolean, cams: Map<string, Followed>) {
+  let offset = 0;
+  let expectedTotal: number | undefined;
+  const categorySeen = new Set<string>();
+  while (true) {
+    // Leave room for interactive requests while walking large lists. Waiting
+    // outside the shared request queue keeps status lookups responsive.
+    if (offline && offset) await delay(500, undefined, { signal: context.signal });
+    const params = new URLSearchParams({ limit: String(FOLLOW_PAGE_SIZE), offset: String(offset), follow: "true" });
+    if (offline) params.set("offline", "true");
+    const response = await chaturbateRequest(context, `https://chaturbate.com/api/ts/roomlist/room-list/?${params}`, {
+      headers: accountHeaders(cookies), redirect: "manual", signal: requestSignal(context),
+    });
+    if (response.status >= 300 && response.status < 400) throw new Error("The Chaturbate followed list redirected to login. Reconnect the account.");
+    if (!response.ok) throw new Error(`The Chaturbate followed list returned HTTP ${response.status}`);
+    let payload: unknown;
+    try { payload = await response.json(); }
+    catch { throw new Error("Chaturbate returned an invalid followed list response"); }
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("Chaturbate returned an invalid followed list response");
+    const value = payload as Record<string, unknown>;
+    if (!("total_count" in value)) throw new Error("Chaturbate did not report the followed list total");
+    const total = strictTotal(value.total_count);
+    if (total === undefined || total > MAX_FOLLOWED_CAMS) throw new Error("The Chaturbate followed list total failed its safety check");
+    if (expectedTotal === undefined) expectedTotal = total;
+    else if (total !== expectedTotal) throw new Error("The Chaturbate followed list changed during synchronization");
+    if (!Array.isArray(value.rooms)) throw new Error("Chaturbate returned an invalid followed room list");
+    const rooms = value.rooms;
+    if (rooms.length > FOLLOW_PAGE_SIZE) throw new Error("The Chaturbate followed list exceeded its requested page size");
+    for (const room of rooms) {
+      if (!room || typeof room !== "object" || Array.isArray(room) || (room as Record<string, unknown>).is_following !== true) {
+        throw new Error("Chaturbate ignored the followed-only filter");
+      }
+      const cam = followedCam(room as Record<string, unknown>, offline);
+      if (!cam) throw new Error("The Chaturbate followed list contains an invalid room");
+      const key = cam.username.toLowerCase();
+      if (categorySeen.has(key)) throw new Error("The Chaturbate followed list contains duplicate rooms");
+      categorySeen.add(key);
+      if (!cams.has(key)) cams.set(key, cam);
+      if (cams.size > MAX_FOLLOWED_CAMS) throw new Error("The Chaturbate followed list exceeded its safety limit");
+    }
+    // The offset advances over Chaturbate's raw result window. Some
+    // unavailable/deleted followed rooms count toward total_count but are
+    // omitted from `rooms`, so advancing by rooms.length skips or loops.
+    if (offset + FOLLOW_PAGE_SIZE >= total) break;
+    offset += FOLLOW_PAGE_SIZE;
+  }
 }
 
 async function followedSnapshot(context: PluginContext): Promise<LiveCamFavoriteSnapshot> {
@@ -131,59 +196,54 @@ async function followedSnapshot(context: PluginContext): Promise<LiveCamFavorite
   catch (error) { return { cams: [], authoritative: false, skippedReason: error instanceof Error ? error.message : String(error) }; }
   if (!cookies) return { cams: [], authoritative: false, skippedReason: "Connect a Chaturbate account to synchronize followed creators." };
 
-  const cams = new Map<string, LiveCam & { online: boolean }>();
+  const session = sessionFingerprint(cookies);
+  let state = follows.get(context.fetch);
+  if (state?.session !== session) {
+    state = { session, roster: new Map(), expiresAt: 0, retryAt: 0, revision: 0 };
+    follows.set(context.fetch, state);
+  }
+  const revision = state.revision;
+  const cams = new Map<string, Followed>();
+  let onlineCheckedAt: number | undefined;
   try {
-    for (const offline of [false, true]) {
-      let offset = 0;
-      let expectedTotal: number | undefined;
-      const categorySeen = new Set<string>();
-      while (true) {
-        const params = new URLSearchParams({ limit: String(FOLLOW_PAGE_SIZE), offset: String(offset), follow: "true" });
-        if (offline) params.set("offline", "true");
-        const response = await chaturbateRequest(context, `https://chaturbate.com/api/ts/roomlist/room-list/?${params}`, {
-          headers: accountHeaders(cookies), redirect: "manual", signal: requestSignal(context),
-        });
-        if (response.status >= 300 && response.status < 400) throw new Error("The Chaturbate followed list redirected to login. Reconnect the account.");
-        if (!response.ok) throw new Error(`The Chaturbate followed list returned HTTP ${response.status}`);
-        let payload: unknown;
-        try { payload = await response.json(); }
-        catch { throw new Error("Chaturbate returned an invalid followed list response"); }
-        if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("Chaturbate returned an invalid followed list response");
-        const value = payload as Record<string, unknown>;
-        if (!("total_count" in value)) throw new Error("Chaturbate did not report the followed list total");
-        const total = strictTotal(value.total_count);
-        if (total === undefined || total > MAX_FOLLOWED_CAMS) throw new Error("The Chaturbate followed list total failed its safety check");
-        if (expectedTotal === undefined) expectedTotal = total;
-        else if (total !== expectedTotal) throw new Error("The Chaturbate followed list changed during synchronization");
-        if (!Array.isArray(value.rooms)) throw new Error("Chaturbate returned an invalid followed room list");
-        const rooms = value.rooms;
-        if (rooms.length > FOLLOW_PAGE_SIZE) throw new Error("The Chaturbate followed list exceeded its requested page size");
-        for (const room of rooms) {
-          if (!room || typeof room !== "object" || Array.isArray(room) || (room as Record<string, unknown>).is_following !== true) {
-            throw new Error("Chaturbate ignored the followed-only filter");
-          }
-          const cam = followedCam(room as Record<string, unknown>, offline);
-          if (!cam) throw new Error("The Chaturbate followed list contains an invalid room");
-          const key = cam.username.toLowerCase();
-          if (categorySeen.has(key)) throw new Error("The Chaturbate followed list contains duplicate rooms");
-          categorySeen.add(key);
-          if (!cams.has(key)) cams.set(key, cam);
-          if (cams.size > MAX_FOLLOWED_CAMS) throw new Error("The Chaturbate followed list exceeded its safety limit");
-        }
-        // The offset advances over Chaturbate's raw result window. Some
-        // unavailable/deleted followed rooms count toward total_count but are
-        // omitted from `rooms`, so advancing by rooms.length skips or loops.
-        if (offset + FOLLOW_PAGE_SIZE >= total) break;
-        offset += FOLLOW_PAGE_SIZE;
+    await loadFollowed(context, cookies, false, cams);
+    onlineCheckedAt = Date.now();
+    if (state.expiresAt > onlineCheckedAt) {
+      // Cache membership only. The fresh online list wins, including creators
+      // who were live during the full import and have since gone offline.
+      for (const [key, cam] of state.roster) {
+        if (!cams.has(key)) cams.set(key, { ...cam, online: false, viewers: 0 });
       }
+      if (cams.size > MAX_FOLLOWED_CAMS) throw new Error("The Chaturbate followed list exceeded its safety limit");
+      if (revision === state.revision) state.roster = cams;
+      return { cams: [...cams.values()], authoritative: true, cachedRoster: true, onlineCheckedAt };
     }
-    if (cams.size) verifiedAccountSessions.add(createHash("sha256").update(cookies.get("sessionid") ?? "").digest("hex"));
+    if (state.retryAt > onlineCheckedAt) {
+      return { cams: [...cams.values()], authoritative: false, onlineCheckedAt,
+        skippedReason: "Chaturbate online favorites are up to date. Offline favorites will refresh after the provider cooldown." };
+    }
+    try {
+      await loadFollowed(context, cookies, true, cams);
+    } catch (error) {
+      // Give online refreshes priority after the shared cooldown expires.
+      const retryAt = (error as { retryAt?: number })?.retryAt;
+      // Even a long Retry-After should leave a background sync for online rooms alone.
+      state.retryAt = Math.max(retryAt ? retryAt + 5 * 60_000 : 0, Date.now() + OFFLINE_BACKOFF_MS);
+      throw error;
+    }
+    if (cams.size) verifiedAccountSessions.add(session);
     else await validateAccountSession(context, cookies);
-    return { cams: [...cams.values()], authoritative: true };
+    if (revision === state.revision) {
+      state.roster = cams;
+      state.expiresAt = Date.now() + OFFLINE_REFRESH_MS;
+      state.retryAt = 0;
+    }
+    return { cams: [...cams.values()], authoritative: true, onlineCheckedAt };
   } catch (error) {
     const skippedReason = error instanceof Error ? error.message : String(error);
     context.log("warn", "Chaturbate favorite synchronization skipped", { reason: skippedReason });
-    return { cams: [...cams.values()], authoritative: false, skippedReason };
+    const retryAt = (error as { retryAt?: number })?.retryAt;
+    return { cams: [...cams.values()], authoritative: false, onlineCheckedAt, retryAt, skippedReason };
   }
 }
 
@@ -208,6 +268,12 @@ async function setRemoteFavorite(context: PluginContext, cam: LiveCam, favorite:
   try { payload = await verification.json(); } catch { payload = undefined; }
   const following = payload && typeof payload === "object" && !Array.isArray(payload) ? (payload as Record<string, unknown>).following : undefined;
   if (!verification.ok || following !== favorite) throw new Error(`Chaturbate did not confirm that ${username} was ${favorite ? "followed" : "unfollowed"}`);
+  const state = follows.get(context.fetch);
+  if (state?.session === sessionFingerprint(cookies)) {
+    state.revision++;
+    if (favorite) state.roster.set(username.toLowerCase(), { ...cam, pageUrl: roomUrl, online: false, viewers: 0 });
+    else state.roster.delete(username.toLowerCase());
+  }
   return { synchronized: true };
 }
 

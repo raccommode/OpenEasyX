@@ -19,10 +19,14 @@ type RecordingOptions = { recordingMaxHeight?: number; scraperPluginId?: string;
 
 type ProxySource = { headers: Record<string, string>; request?: LiveStream["request"]; scope?: string };
 type ProxyEntry = ProxySource & { url?: string; body?: string; expiresAt: number };
-type ProviderResult = { items: PublicLiveCam[]; total: number; status: LiveCamProviderStatus };
+type ProviderResult = { items: PublicLiveCam[]; total: number; status: LiveCamProviderStatus; errorStatus?: number };
 type LiveCamListQuery = LiveCamQuery & { providerId?: string; favoritesOnly?: boolean };
 
 function text(value: unknown): string | undefined { return typeof value === "string" && value.trim() ? value.trim() : undefined; }
+function upstreamStatus(error: unknown) {
+  const status = (error as { statusCode?: number })?.statusCode;
+  return status === 429 || (!status && /\b429\b/.test(String(error))) ? 429 : 502;
+}
 function whole(value: unknown): number { const parsed = Number(value); return Number.isInteger(parsed) && parsed >= 0 ? parsed : 0; }
 export function liveCamProfileAge(age: number | undefined): number | undefined {
   return age !== undefined && age > 120 ? undefined : age;
@@ -41,7 +45,7 @@ export class LiveCamService {
   private providerLoads = new Map<string, Promise<ProviderResult>>();
   private providerResults = new Map<string, { result: ProviderResult; expiresAt: number }>();
   private favoriteSyncs = new Map<string, Promise<LiveCamFavoriteSyncResult>>();
-  private favoriteSnapshots = new Map<string, { snapshot: LiveCamFavoriteSnapshot; expiresAt: number }>();
+  private favoriteSnapshots = new Map<string, { snapshot: LiveCamFavoriteSnapshot; expiresAt: number; onlineUntil: number }>();
   private favoriteStatuses = new Map<string, { cam: LiveCam; expiresAt: number }>();
   private favoriteWrites = new Map<string, Promise<void>>();
   private favoriteEpoch = new Map<string, number>();
@@ -98,7 +102,10 @@ export class LiveCamService {
         snapshot.cams = [...partial.values()];
       }
       if (epoch === this.favoriteEpoch.get(providerId)) {
-        this.favoriteSnapshots.set(providerId, { snapshot, expiresAt: Date.now() + (snapshot.authoritative ? 60_000 : 120_000) });
+        // Slow offline pagination and repeated page views must not extend a live confirmation.
+        const onlineUntil = (snapshot.onlineCheckedAt ?? Date.now()) + 60_000;
+        const expiresAt = snapshot.authoritative || snapshot.onlineCheckedAt !== undefined ? onlineUntil : snapshot.retryAt ?? Date.now() + 120_000;
+        this.favoriteSnapshots.set(providerId, { snapshot, expiresAt, onlineUntil });
       }
       return snapshot;
     })().finally(() => { if (this.snapshotLoads.get(providerId) === operation) this.snapshotLoads.delete(providerId); });
@@ -142,9 +149,9 @@ export class LiveCamService {
           if (plugin.listFollowedLiveCams) {
             const snapshot = await this.followedSnapshot(entry.manifest.id);
             if (!snapshot.authoritative) warning = snapshot.skippedReason ?? "Account favorites could not be synchronized. Local favorites are still saved.";
-            if (snapshot.authoritative && epoch === this.favoriteEpoch.get(entry.manifest.id)) await this.reconcileFavorites(entry.manifest.id, snapshot.cams);
+            if (snapshot.authoritative && epoch === this.favoriteEpoch.get(entry.manifest.id)) await this.reconcileFavorites(entry.manifest.id, snapshot.cams, snapshot.cachedRoster);
             if (!snapshot.authoritative && epoch === this.favoriteEpoch.get(entry.manifest.id)) await this.preservePartialFavorites(entry.manifest.id, snapshot.cams);
-            const transientFailure = !snapshot.authoritative && /429|limit|fetch|timeout|timed out|network|HTTP 5/i.test(snapshot.skippedReason ?? "");
+            const transientFailure = !snapshot.authoritative && (snapshot.onlineCheckedAt !== undefined || /429|limit|fetch|timeout|timed out|network|HTTP 5/i.test(snapshot.skippedReason ?? ""));
             const remote = new Map(snapshot.cams.map((cam) => [cam.username.toLowerCase(), cam]));
             const savedFavorites = this.db.listLiveCamFavorites(entry.manifest.id).sort((a, b) =>
               (this.favoriteStatuses.get(`${entry.manifest.id}:${a.camId.toLowerCase()}`)?.expiresAt ?? 0) - (this.favoriteStatuses.get(`${entry.manifest.id}:${b.camId.toLowerCase()}`)?.expiresAt ?? 0));
@@ -246,7 +253,7 @@ export class LiveCamService {
       };
     } catch (error) {
       return {
-        items: [], total: 0,
+        items: [], total: 0, errorStatus: upstreamStatus(error),
         status: { id: entry.manifest.id, name: entry.manifest.name, ok: false, count: 0, error: error instanceof Error ? error.message : String(error) },
       };
     }
@@ -305,19 +312,38 @@ export class LiveCamService {
   async get(providerId: string, camId: string): Promise<PublicLiveCam> {
     const entry = this.livePlugins(providerId)[0];
     if (!entry) throw Object.assign(new Error("The selected live-cam plugin is not installed"), { statusCode: 404 });
-    const cached = this.recentCams.get(`${providerId}:${camId.toLowerCase()}`);
-    if (cached && cached.expiresAt > Date.now()) return this.linkPerformer({ ...cached.cam, favorite: this.db.isLiveCamFavorite(providerId, cached.cam.username) });
+    const needle = camId.toLowerCase();
+    const matches = (cam: LiveCam) => cam.id.toLowerCase() === needle || cam.username.toLowerCase() === needle;
+    const account = this.favoriteSnapshots.get(providerId);
+    const followed = account && account.onlineUntil > Date.now() ? account.snapshot.cams.find(matches) : undefined;
+    const confirmed = (cam: LiveCam) => cam.online === true && !cam.statusUnavailable && pluginMatchesSource(entry.manifest, cam.pageUrl);
+    if (followed && confirmed(followed) && this.db.isLiveCamFavorite(providerId, followed.username)) {
+      return this.linkPerformer({ ...followed, providerId, providerName: entry.manifest.name, favorite: true });
+    }
+    const cached = this.recentCams.get(`${providerId}:${needle}`);
+    if (!followed && cached && cached.expiresAt > Date.now()) return this.linkPerformer({ ...cached.cam, favorite: this.db.isLiveCamFavorite(providerId, cached.cam.username) });
     const plugin = this.plugins.get(providerId);
-    const saved = this.db.listLiveCamFavorites(providerId).find((cam) => cam.camId.toLowerCase() === camId.toLowerCase() || cam.username.toLowerCase() === camId.toLowerCase());
+    const saved = this.db.listLiveCamFavorites(providerId).find((cam) => cam.camId.toLowerCase() === needle || cam.username.toLowerCase() === needle);
     if (plugin.getLiveCam && saved) {
-      const cam = await plugin.getLiveCam(this.plugins.context(providerId), { ...saved, id: saved.camId });
+      const key = `${providerId}:${saved.camId.toLowerCase()}`;
+      const status = this.favoriteStatuses.get(key);
+      if (!followed && status && status.expiresAt > Date.now() && confirmed(status.cam)) {
+        return this.linkPerformer({ ...status.cam, providerId, providerName: entry.manifest.name, favorite: true });
+      }
+      const epoch = this.favoriteEpoch.get(providerId);
+      let cam: LiveCam;
+      try {
+        cam = await plugin.getLiveCam(this.plugins.context(providerId), { ...saved, id: saved.camId });
+      } catch (error) {
+        throw Object.assign(new Error(error instanceof Error ? error.message : "The live provider could not be reached"), { statusCode: upstreamStatus(error) });
+      }
       if (cam.online === false) throw Object.assign(new Error("This cam is no longer live"), { statusCode: 404 });
+      if (epoch === this.favoriteEpoch.get(providerId) && confirmed(cam)) this.favoriteStatuses.set(key, { cam, expiresAt: Date.now() + 60_000 });
       return this.linkPerformer({ ...cam, providerId, providerName: entry.manifest.name, favorite: true });
     }
     const result = await this.listProvider(entry, { page: 1, pageSize: 48, search: camId });
-    if (!result.status.ok) throw Object.assign(new Error(result.status.error ?? "The live provider could not be reached"), { statusCode: 502 });
-    const needle = camId.toLowerCase();
-    const cam = result.items.find((item) => item.id.toLowerCase() === needle || item.username.toLowerCase() === needle);
+    if (!result.status.ok) throw Object.assign(new Error(result.status.error ?? "The live provider could not be reached"), { statusCode: result.errorStatus ?? 502 });
+    const cam = result.items.find(matches);
     if (!cam) throw Object.assign(new Error("This cam is no longer live"), { statusCode: 404 });
     return cam;
   }
@@ -405,7 +431,7 @@ export class LiveCamService {
 
     if (epoch !== this.favoriteEpoch.get(providerId)) return { providerId, synced: 0, added: 0, removed: 0, authoritative: false, skippedReason: "Favorites changed during synchronization; retrying on the next refresh." };
     this.providerResults.clear();
-    return { providerId, ...await this.reconcileFavorites(providerId, snapshot.cams), authoritative: true };
+    return { providerId, ...await this.reconcileFavorites(providerId, snapshot.cams, snapshot.cachedRoster), authoritative: true };
   }
 
   private async preservePartialFavorites(providerId: string, cams: LiveCam[]) {
@@ -413,16 +439,17 @@ export class LiveCamService {
     let count = 0;
     const entry = this.livePlugins(providerId)[0]; if (!entry) return;
     const removed = new Set(this.db.listLiveCamFavoriteChanges(providerId).filter((change) => !change.favorite).map((change) => change.cam.username.toLowerCase()));
+    const performers = this.db.listPerformers();
     for (const cam of cams) {
       if (++count % 10 === 0) await yieldToIO();
       if (epoch !== this.favoriteEpoch.get(providerId)) return;
-      if (removed.has(cam.username.toLowerCase()) || !cam.username.trim() || !cam.id.trim() || !pluginMatchesSource(entry.manifest, cam.pageUrl)) continue;
+      if (cam.statusUnavailable || removed.has(cam.username.toLowerCase()) || !cam.username.trim() || !cam.id.trim() || !pluginMatchesSource(entry.manifest, cam.pageUrl)) continue;
       this.db.setLiveCamFavorite(providerId, { ...cam, camId: cam.id }, true);
-      this.createPerformer(providerId, cam);
+      this.createPerformer(providerId, cam, performers);
     }
   }
 
-  private async reconcileFavorites(providerId: string, cams: LiveCam[]): Promise<Pick<LiveCamFavoriteSyncResult, "synced" | "added" | "removed">> {
+  private async reconcileFavorites(providerId: string, cams: LiveCam[], cachedRoster = false): Promise<Pick<LiveCamFavoriteSyncResult, "synced" | "added" | "removed">> {
     const epoch = this.favoriteEpoch.get(providerId);
     let count = 0;
     const checkpoint = async () => {
@@ -443,27 +470,32 @@ export class LiveCamService {
 
     for (const change of this.db.listLiveCamFavoriteChanges(providerId)) {
       const key = change.cam.username.toLowerCase();
-      if (change.state === "sent" && unique.has(key) === change.favorite) this.db.confirmLiveCamFavoriteChange(change.revision);
+      if (!cachedRoster && change.state === "sent" && unique.has(key) === change.favorite) this.db.confirmLiveCamFavoriteChange(change.revision);
       else if (change.favorite) unique.set(key, unique.get(key) ?? { ...change.cam, id: change.cam.camId, online: false });
       else unique.delete(key);
     }
     const previous = this.db.listLiveCamFavorites(providerId);
     const originalKeys = new Set(previous.map((favorite) => favorite.username.toLowerCase()));
-    const previousKeys = new Set(originalKeys);
+    const previousKeys = cachedRoster ? new Set<string>() : new Set(originalKeys);
+    // During a first import, avoid re-reading every performer for each new
+    // username. The indexed identity lookup still runs for each creator.
+    const performers = this.db.listPerformers();
     for (const [key, cam] of unique) {
+      if (cachedRoster && cam.online === false && originalKeys.has(key)) continue;
       if (++count % 10 === 0) await checkpoint();
       this.db.setLiveCamFavorite(providerId, {
         camId: cam.id, username: cam.username, title: cam.title, pageUrl: cam.pageUrl, thumbnailUrl: cam.thumbnailUrl,
       }, true);
-      this.createPerformer(providerId, cam);
+      this.createPerformer(providerId, cam, performers);
       previousKeys.delete(key);
     }
     for (const favorite of previous) {
+      if (!previousKeys.size) break;
       if (++count % 10 === 0) await checkpoint();
       if (previousKeys.has(favorite.username.toLowerCase())) this.db.setLiveCamFavorite(providerId, favorite, false);
     }
     for (const cached of this.recentCams.values()) {
-      if (cached.cam.providerId === providerId) cached.cam.favorite = unique.has(cached.cam.username.toLowerCase());
+      if (cached.cam.providerId === providerId) cached.cam.favorite = unique.has(cached.cam.username.toLowerCase()) || (cachedRoster && originalKeys.has(cached.cam.username.toLowerCase()));
     }
     return {
       synced: unique.size,
@@ -472,19 +504,19 @@ export class LiveCamService {
     };
   }
 
-  createPerformer(providerId: string, cam: LiveCam) {
-    const result = this.upsertPerformer(providerId, cam);
+  createPerformer(providerId: string, cam: LiveCam, performers?: Performer[]) {
+    const result = this.upsertPerformer(providerId, cam, performers);
     this.saveImage?.(providerId, cam, result.performer);
     return result;
   }
 
-  private upsertPerformer(providerId: string, cam: LiveCam): { performer: Performer; source: Source; created: boolean; sourceCreated: boolean } {
+  private upsertPerformer(providerId: string, cam: LiveCam, performers?: Performer[]): { performer: Performer; source: Source; created: boolean; sourceCreated: boolean } {
     const entry = this.livePlugins(providerId)[0];
     if (!entry) throw Object.assign(new Error("The selected live-cam plugin is not installed"), { statusCode: 404 });
     if (!pluginMatchesSource(entry.manifest, cam.pageUrl)) throw Object.assign(new Error(`${entry.manifest.name} does not support this live URL`), { statusCode: 400 });
     const username = cam.username.trim();
     const identities = new Set([username, cam.id, `live:${username}`].map((value) => value.trim().toLowerCase()));
-    const existing = this.db.findPerformerByIdentity(providerId, username) ?? this.findPerformer(providerId, cam);
+    const existing = this.db.findPerformerByIdentity(providerId, username) ?? this.findPerformer(providerId, cam, performers);
     const performer = existing?.externalRefs[providerId] === username && (existing.imageUrl || !cam.thumbnailUrl)
       ? existing
       : this.db.upsertPerformer({ externalId: username, name: username, imageUrl: existing?.imageUrl ?? cam.thumbnailUrl }, providerId, existing?.id);

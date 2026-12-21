@@ -18,6 +18,9 @@ export class LiveCamImages {
   constructor(private db: Database, private plugins: PluginManager, private directory: string) {}
 
   ensure(providerId: string, cam: LiveCam, performer: Performer): Promise<void> {
+    // Importing an offline roster should not queue a room-page request per
+    // favorite on the same IP limit as interactive Chaturbate requests.
+    if (providerId === "org.easyx.chaturbate" && cam.online === false && !cam.profileImageUrl) return Promise.resolve();
     const stableUrl = (value?: string) => { try { const url = new URL(value!); return `${url.origin}${url.pathname}`; } catch { return value; } };
     const signature = JSON.stringify([providerId, cam.online, stableUrl(cam.profileImageUrl), stableUrl(cam.thumbnailUrl)]);
     if (performer.imageUrl?.startsWith("/api/") || ((this.retryAt.get(performer.id) ?? 0) > Date.now() && this.retrySignature.get(performer.id) === signature)) return Promise.resolve();
@@ -37,8 +40,10 @@ export class LiveCamImages {
 
   private async store(providerId: string, cam: LiveCam, performer: Performer) {
     const context = this.plugins.context(providerId, AbortSignal.timeout(20_000));
-    const candidates = await liveProfileImages(context, cam).catch(() => [] as string[]);
     const fallback = cam.online !== false ? profileImageUrl(cam.thumbnailUrl, cam.pageUrl) : undefined;
+    // Followed live rooms already supply a thumbnail on the image CDN.
+    const useThumbnail = providerId === "org.easyx.chaturbate" && cam.online && !cam.profileImageUrl && fallback;
+    const candidates = useThumbnail ? [] : await liveProfileImages(context, cam).catch(() => [] as string[]);
     if (fallback) candidates.push(fallback);
     // Preserve existing manually selected images, including edits while a fetch is in flight.
     const previous = performer.imageUrl;

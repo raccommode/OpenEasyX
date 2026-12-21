@@ -7,7 +7,7 @@ import chaturbate, { chaturbateLiveCam, chaturbateLiveCamPage, chaturbateLiveCan
 import { ytDlpDownload } from "../yt-dlp-utils.js";
 
 const temporaryDirectories: string[] = [];
-afterEach(() => { for (const directory of temporaryDirectories.splice(0)) fs.rmSync(directory, { recursive: true, force: true }); });
+afterEach(() => { vi.useRealTimers(); for (const directory of temporaryDirectories.splice(0)) fs.rmSync(directory, { recursive: true, force: true }); });
 
 function accountContext(fetchImpl: typeof fetch, cookieLines = ".chaturbate.com\tTRUE\t/\tTRUE\t0\tsessionid\taccount-session\n.chaturbate.com\tTRUE\t/\tTRUE\t0\tcsrftoken\tcsrf-token"): PluginContext {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "easyx-chaturbate-")); temporaryDirectories.push(directory);
@@ -173,6 +173,102 @@ describe("Chaturbate plugin", () => {
     expect(result).toMatchObject({ authoritative: true, cams: [{ username: "first_offline" }, { username: "last_offline" }] });
     const requestedOffsets = fetchMock.mock.calls.map((call) => String(call[0])).filter((url) => url.includes("offline=true")).map((url) => new URL(url).searchParams.get("offset"));
     expect(requestedOffsets).toEqual(["0", "90"]);
+  });
+
+  it("refreshes only online follows between full imports of 1,224 favorites, including status transitions", async () => {
+    vi.useFakeTimers({ now: 0, toFake: ["Date"] });
+    let firstOnline = 0;
+    const request = vi.fn(async (input: string | URL | Request) => {
+      const params = new URL(String(input)).searchParams;
+      const offset = Number(params.get("offset"));
+      const all = Array.from({ length: 1224 }, (_, i) => i)
+        .filter(i => (i >= firstOnline && i < firstOnline + 50) !== params.has("offline"));
+      return Response.json({ total_count: all.length, rooms: all.slice(offset, offset + 90)
+        .map(i => ({ username: "room" + i, is_following: true, num_users: 42 })) });
+    });
+    const context = accountContext(request);
+    const read = () => chaturbate.listFollowedLiveCams!(context);
+    expect((await read()).cams).toHaveLength(1224);
+    expect(request).toHaveBeenCalledTimes(15);
+    firstOnline = 1;
+    for (const minute of [1, 5, 29]) {
+      vi.setSystemTime(minute * 60_000);
+      const result = await read();
+      expect(result.authoritative).toBe(true);
+      expect(result.cams).toHaveLength(1224);
+      expect(result.cams.filter(cam => cam.online)).toHaveLength(50);
+      expect(result.cams.find(cam => cam.id === "room0")).toMatchObject({ online: false, viewers: 0 });
+      expect(result.cams.find(cam => cam.id === "room50")).toMatchObject({ online: true, viewers: 42 });
+    }
+    expect(request).toHaveBeenCalledTimes(18);
+    vi.setSystemTime(30 * 60_000 + 1);
+    await read();
+    expect(request).toHaveBeenCalledTimes(33);
+  }, 30_000);
+
+  it.each([429, 503])("backs off incomplete offline pages after HTTP %i without extending the online cooldown", async (status) => {
+    vi.useFakeTimers({ now: 0, toFake: ["Date"] });
+    let limited = true;
+    const request = vi.fn(async (input: string | URL | Request) => {
+      const params = new URL(String(input)).searchParams;
+      const offset = Number(params.get("offset"));
+      const offline = params.has("offline");
+      if (offline && offset === 180 && limited) return new Response("", { status, headers: { "retry-after": "180" } });
+      return Response.json({ total_count: offline ? 190 : 1, rooms: [{ username: offline ? "off" + offset : "live", is_following: true }] });
+    });
+    const context = accountContext(request);
+    const read = () => chaturbate.listFollowedLiveCams!(context);
+    const partial = await read();
+    expect(partial.authoritative).toBe(false);
+    expect(partial.cams.map(c => c.username)).toEqual(["live", "off0", "off90"]);
+    expect(request).toHaveBeenCalledTimes(4);
+    vi.setSystemTime(179_999);
+    expect((await read()).cams).toEqual([]);
+    expect(request).toHaveBeenCalledTimes(4);
+    vi.setSystemTime(180_001);
+    expect(await read()).toMatchObject({ authoritative: false, cams: [{ username: "live", online: true }] });
+    expect(request).toHaveBeenCalledTimes(5);
+    vi.setSystemTime(15 * 60_000 + 1);
+    limited = false;
+    expect((await read()).authoritative).toBe(true);
+    expect(request).toHaveBeenCalledTimes(9);
+  }, 10_000);
+
+  it("resumes online first after a long Retry-After and never confirms private rooms as live", async () => {
+    vi.useFakeTimers({ now: 0, toFake: ["Date"] });
+    const request = vi.fn(async (input: string | URL | Request) => {
+      if (new URL(String(input)).searchParams.has("offline")) return new Response("", { status: 429, headers: { "retry-after": "1800" } });
+      return Response.json({ total_count: 1, rooms: [{ username: "alice", is_following: true, current_show: "private" }] });
+    });
+    const context = accountContext(request);
+    expect(await chaturbate.listFollowedLiveCams!(context)).toMatchObject({ authoritative: false, retryAt: 1_800_000 });
+    vi.setSystemTime(1_800_001);
+    expect(await chaturbate.listFollowedLiveCams!(context)).toMatchObject({ cams: [{ username: "alice", online: false }] });
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps verified edits through online-only refreshes and isolates account changes", async () => {
+    let following = false;
+    const request = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.pathname.includes("chatvideocontext")) return Response.json({ following });
+      if (!url.pathname.includes("room-list")) return new Response("{}");
+      const username = String((init?.headers as Record<string, string>).cookie).includes("second") ? "second" : "alice";
+      const rooms = url.searchParams.has("offline") ? [{ username, is_following: true }] : [];
+      return Response.json({ rooms, total_count: rooms.length });
+    });
+    const context = accountContext(request);
+    const read = async () => (await chaturbate.listFollowedLiveCams!(context)).cams.map(c => c.username);
+    const edit = (username: string) => chaturbate.setLiveCamFavorite!(context, { id: username, username, pageUrl: `https://chaturbate.com/${username}/` }, following);
+    expect(await read()).toEqual(["alice"]);
+    await edit("alice"); following = true; await edit("bob");
+    expect(await read()).toEqual(["bob"]);
+    context.config = accountContext(request, ".chaturbate.com\tTRUE\t/\tTRUE\t0\tsessionid\tsecond").config;
+    expect(await read()).toEqual(["second"]);
+    context.runCommand = vi.fn(async () => ({ exitCode: 0, stdout: "2026.08.19\n", stderr: "" }));
+    await chaturbate.testConnection!(context);
+    expect(await read()).toEqual(["second"]);
+    expect(request.mock.calls.filter(([url]) => String(url).includes("offline=true"))).toHaveLength(3);
   });
 
   it("mirrors favorite changes to Chaturbate and verifies the remote result", async () => {

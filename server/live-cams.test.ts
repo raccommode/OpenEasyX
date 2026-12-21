@@ -309,17 +309,121 @@ describe("Open EasyX live cams", () => {
     });
   });
 
+  it("opens live favorites from a fresh background snapshot without extending it when paging", async () => {
+    const { plugins, service } = await fixture(); plugins.install("test.live");
+    const plugin = plugins.get("test.live");
+    const lookup = vi.fn(async () => { throw new Error("HTTP 429"); });
+    plugin.getLiveCam = lookup;
+    const cams = ["alice", "bob", "offline", "unknown"].map((name, i) => ({
+      id: "id-" + name, username: name, online: i !== 2, statusUnavailable: i === 3, viewers: 30 - i, pageUrl: "https://live.test/" + name,
+    }));
+    plugin.listFollowedLiveCams = async () => ({ cams, authoritative: true });
+    vi.useFakeTimers({ now: 0, toFake: ["Date"] });
+    try {
+      await service.syncFavorites("test.live");
+      await expect(service.get("test.live", "ID-BOB")).resolves.toMatchObject({ username: "bob", favorite: true, performerId: expect.any(String) });
+      vi.setSystemTime(59_999);
+      await service.list({ page: 1, pageSize: 1, favoritesOnly: true });
+      await expect(service.get("test.live", "Alice")).resolves.toMatchObject({ online: true });
+      expect(lookup).not.toHaveBeenCalled();
+      for (const id of ["offline", "unknown"]) await expect(service.get("test.live", id)).rejects.toMatchObject({ statusCode: 429 });
+      vi.setSystemTime(60_001);
+      await expect(service.get("test.live", "alice")).rejects.toMatchObject({ statusCode: 429 });
+      expect(lookup).toHaveBeenCalledTimes(3);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("uses partial online results during offline backoff without probing or removing absent favorites", async () => {
+    const { database, plugins, service } = await fixture(); plugins.install("test.live");
+    const plugin = plugins.get("test.live");
+    const cam = (username: string) => ({ id: username, username, pageUrl: "https://live.test/" + username, online: true });
+    const live = vi.fn(async () => { throw new Error("Bad response"); });
+    plugin.getLiveCam = live;
+    const read = vi.fn().mockResolvedValueOnce({ cams: [cam("alice"), cam("bob")], authoritative: true })
+      .mockImplementation(async () => ({ cams: [cam("carol")], authoritative: false, onlineCheckedAt: Date.now(), skippedReason: "Offline refresh deferred" }));
+    plugin.listFollowedLiveCams = read;
+    vi.useFakeTimers({ now: 0, toFake: ["Date"] });
+    try {
+      await service.syncFavorites("test.live");
+      vi.setSystemTime(60_001);
+      await service.syncFavorites("test.live");
+      const result = await service.list({ page: 1, pageSize: 12, favoritesOnly: true });
+      expect(result.total).toBe(3);
+      expect(result.items[0]).toMatchObject({ username: "carol", online: true });
+      expect(result.items.slice(1).every(c => c.statusUnavailable)).toBe(true);
+      await expect(service.get("test.live", "carol")).resolves.toMatchObject({ favorite: true });
+      expect(live).not.toHaveBeenCalled();
+      await expect(service.get("test.live", "alice")).rejects.toMatchObject({ statusCode: 502 });
+      vi.setSystemTime(120_002);
+      await service.syncFavorites("test.live");
+      expect(read).toHaveBeenCalledTimes(3);
+      expect(database.listLiveCamFavorites("test.live")).toHaveLength(3);
+      service.resetProviderSession("test.live");
+      await expect(service.get("test.live", "carol")).rejects.toMatchObject({ statusCode: 502 });
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("retries at the provider deadline even after a refresh just before the cooldown ends", async () => {
+    const { plugins, service } = await fixture(); plugins.install("test.live");
+    const cam = { id: "alice", username: "alice", pageUrl: "https://live.test/alice", online: true };
+    const read = vi.fn().mockResolvedValueOnce({ authoritative: false, onlineCheckedAt: 0, retryAt: 120_000, cams: [cam] })
+      .mockResolvedValueOnce({ authoritative: false, retryAt: 120_000, cams: [], skippedReason: "HTTP 429" })
+      .mockResolvedValueOnce({ authoritative: true, cams: [cam] });
+    plugins.get("test.live").listFollowedLiveCams = read;
+    vi.useFakeTimers({ now: 0, toFake: ["Date"] });
+    try {
+      const list = () => service.list({ page: 1, pageSize: 12, favoritesOnly: true });
+      await expect(list()).resolves.toMatchObject({ items: [{ online: true }] });
+      vi.setSystemTime(118_000);
+      await expect(list()).resolves.toMatchObject({ items: [{ statusUnavailable: true }] });
+      vi.setSystemTime(120_001);
+      expect((await list()).items[0].statusUnavailable).toBeFalsy();
+      expect(read).toHaveBeenCalledTimes(3);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("requires a fresh full list to remove absent favorites or confirm sent edits", async () => {
+    const { database, plugins, service } = await fixture(); plugins.install("test.live");
+    const plugin = plugins.get("test.live");
+    const cam = { id: "alice", username: "alice", pageUrl: "https://live.test/alice", online: false };
+    database.setLiveCamFavorite("test.live", { camId: "bob", username: "bob", pageUrl: "https://live.test/bob" }, true);
+    plugin.setLiveCamFavorite = async () => ({ synchronized: true });
+    await service.setFavorite("test.live", cam, true);
+    await service.flushFavoriteChanges("test.live");
+    plugin.listFollowedLiveCams = vi.fn().mockResolvedValueOnce({ authoritative: true, cachedRoster: true, cams: [cam] })
+      .mockResolvedValueOnce({ authoritative: true, cams: [cam] });
+    expect(await service.syncFavorites("test.live")).toMatchObject({ removed: 0 });
+    expect(database.isLiveCamFavorite("test.live", "bob")).toBe(true);
+    expect(service.favoriteChanges()).toMatchObject([{ state: "sent" }]);
+    service.resetProviderSession("test.live");
+    expect(await service.syncFavorites("test.live")).toMatchObject({ removed: 1 });
+    expect(service.favoriteChanges()).toEqual([]);
+  });
+
+  it("keeps explicit offline, provider failure and rate limiting distinct on room opens", async () => {
+    const { database, plugins, service } = await fixture(); plugins.install("test.live");
+    database.setLiveCamFavorite("test.live", { camId: "alice", username: "alice", pageUrl: "https://live.test/alice" }, true);
+    const plugin = plugins.get("test.live");
+    plugin.getLiveCam = vi.fn().mockResolvedValueOnce({ online: false }).mockRejectedValueOnce(new TypeError("fetch failed"))
+      .mockRejectedValueOnce(Object.assign(new Error("Slow down"), { statusCode: 429 }));
+    for (const statusCode of [404, 502, 429]) await expect(service.get("test.live", "alice")).rejects.toMatchObject({ statusCode });
+    plugin.listLiveCams = async () => { throw new Error("HTTP 429"); };
+    await expect(service.get("test.live", "other")).rejects.toMatchObject({ statusCode: 429 });
+  });
+
   it("uses exact room status and opens a favorite outside the provider's limited search catalogue", async () => {
     const { database, plugins, service } = await fixture(); plugins.install("test.live");
     database.setLiveCamFavorite("test.live", { camId: "outside", username: "outside", pageUrl: "https://live.test/outside" }, true);
     const plugin = plugins.get("test.live");
     plugin.listFollowedLiveCams = async () => ({ cams: [], authoritative: false, skippedReason: "Session expired" });
     const search = vi.fn(plugin.listLiveCams!); plugin.listLiveCams = search;
-    plugin.getLiveCam = async (_context, cam) => ({ ...cam, online: true, viewers: 20 });
+    const lookup = vi.fn(async (_context, cam) => ({ ...cam, online: true, viewers: 20 }));
+    plugin.getLiveCam = lookup;
     await expect(service.list({ page: 1, pageSize: 24, favoritesOnly: true })).resolves.toMatchObject({
       total: 1, items: [{ username: "outside", online: true }], providers: [{ warning: "Session expired" }],
     });
     await expect(service.get("test.live", "outside")).resolves.toMatchObject({ username: "outside", online: true });
+    expect(lookup).toHaveBeenCalledTimes(1);
     expect(search).not.toHaveBeenCalled();
   });
 

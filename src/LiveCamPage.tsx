@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type HlsInstance from "hls.js";
 import { AlertTriangle, ArrowLeft, Download, Eye, LoaderCircle, Maximize, Minimize, Pause, Play, Radio, RefreshCw, Search, Server, Star, UserPlus, Users, Volume2, VolumeX } from "lucide-react";
-import { api } from "./api";
+import { api, ApiError } from "./api";
 import { loadPlayerAudio, savePlayerAudio } from "./player-audio";
 import { monitorVideoStalls } from "./video-stall-recovery";
 import { createLiveRefreshBudget, createLiveStallRecovery } from "./live-stream-recovery";
@@ -291,15 +291,19 @@ export function LiveCamCard({ cam, open }: { cam: LiveCam; open: (cam: LiveCam) 
 }
 
 export function LiveCamViewer({ providerId, camId, close }: { providerId: string; camId: string; close: () => void }) {
-  const [cam, setCam] = useState<LiveCam | null>(null); const [error, setError] = useState("");
+  const [cam, setCam] = useState<LiveCam | null>(null); const [error, setError] = useState<Error | null>(null);
   useEffect(() => {
-    const controller = new AbortController(); setCam(null); setError("");
+    const controller = new AbortController(); setCam(null); setError(null);
     void api<LiveCam>(`/api/live-cams/${encodeURIComponent(providerId)}/${encodeURIComponent(camId)}`, { signal: controller.signal })
-      .then(setCam).catch((reason) => { if (!(reason instanceof DOMException && reason.name === "AbortError")) setError(reason instanceof Error ? reason.message : String(reason)); });
+      .then(setCam).catch((reason) => { if (!controller.signal.aborted) setError(reason instanceof Error ? reason : new Error(String(reason))); });
     return () => controller.abort();
   }, [providerId, camId]);
   useEffect(() => { if (cam) document.title = `${cam.username} live · Open EasyX`; }, [cam]);
-  if (error) return <article className="watch-page"><div className="live-unavailable compact"><span><Radio/></span><h2>This cam is no longer live</h2><small>{error}</small><button className="quiet" onClick={close}><ArrowLeft/>Back to Live Cam</button></div></article>;
+  if (error) {
+    const status = error instanceof ApiError ? error.status : undefined;
+    const title = status === 404 ? "This cam is no longer live" : status === 429 ? "Too many requests" : "Room status unavailable";
+    return <article className="watch-page"><div className="live-unavailable compact"><span><Radio/></span><h2>{title}</h2><small>{error.message}</small><button className="quiet" onClick={close}><ArrowLeft/>Back to Live Cam</button></div></article>;
+  }
   if (!cam) return <article className="watch-page"><div className="loading"><LoaderCircle className="spin"/>Opening live cam…</div></article>;
   return <article className="watch-page live-watch-page">
     <section className="theater-stage"><LivePlayer cam={cam} close={close}/></section>

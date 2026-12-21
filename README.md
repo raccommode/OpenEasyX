@@ -47,6 +47,8 @@ Under **Settings → Automation**, **Check for duplicate video clips** compares 
 
 Live creator favorites are saved locally immediately. Connected-provider synchronization runs in the background with a visible status, and pending changes survive restarts and retry during account synchronization. A provider outage or expired login does not discard a saved local favorite.
 
+For connected Chaturbate accounts, Open EasyX reuses live status for up to one minute and refreshes the full list of followed creators every 30 minutes while syncing. Changes made on Chaturbate to offline favorites can take until the next full sync to appear. If the offline import fails, Open EasyX keeps your favorites and waits at least 15 minutes before trying that import again. Online refreshes can resume as soon as the provider allows requests.
+
 The Live Cams source menu keeps the last known count for each provider while it refreshes or if a request fails. A successful response can replace that count with zero. Changing the search, gender or favorites filter starts a new set of counts.
 
 ## Performer accounts and rescanning
