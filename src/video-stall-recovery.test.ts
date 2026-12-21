@@ -71,6 +71,56 @@ describe("video stall monitor", () => {
     await vi.advanceTimersByTimeAsync(1000);
   }
 
+  it("switches once when Safari rejects every frame even while alternating between ready and waiting", async () => {
+    const allFramesDropped = vi.fn(() => true);
+    Object.assign(element, { getVideoPlaybackQuality: () => ({ totalVideoFrames: 726, droppedVideoFrames: 726 }) });
+    cleanup = monitorVideoStalls(element, { allFramesDropped });
+    await tick(3_000, 5);
+    expect(allFramesDropped).not.toHaveBeenCalled();
+    Object.assign(element, { readyState: 2 });
+    await tick(4_500, 6);
+    await tick(16_000, 12);
+    expect(allFramesDropped).toHaveBeenCalledOnce();
+    expect(element.pause).not.toHaveBeenCalled();
+  });
+
+  it("does not switch while hidden, paused, seeking, out of focus or playing normally", async () => {
+    const allFramesDropped = vi.fn(() => true);
+    const quality = { totalVideoFrames: 45, droppedVideoFrames: 45 };
+    Object.assign(element, { getVideoPlaybackQuality: () => quality });
+    cleanup = monitorVideoStalls(element, { allFramesDropped });
+    Object.assign(document, { hidden: true }); await tick(5_000, 7);
+    Object.assign(document, { hidden: false });
+    Object.assign(element, { paused: true }); await tick(10_000, 11);
+    Object.assign(element, { paused: false, seeking: true }); await tick(15_000, 16);
+    Object.assign(element, { seeking: false });
+    vi.mocked(document.hasFocus).mockReturnValue(false); await tick(20_000, 21);
+    vi.mocked(document.hasFocus).mockReturnValue(true);
+    quality.droppedVideoFrames = 2;
+    renderedFrame?.(24_800, { mediaTime: 25.8 } as VideoFrameCallbackMetadata);
+    await tick(25_000, 26);
+    expect(allFramesDropped).not.toHaveBeenCalled();
+    expect(element.pause).not.toHaveBeenCalled();
+  });
+
+  it("accepts progress from native HLS counters when Safari skips frame callbacks", async () => {
+    Object.assign(element, { getVideoPlaybackQuality: () => ({ totalVideoFrames: Math.floor(now / 33), droppedVideoFrames: 0 }) });
+    const reload = vi.fn();
+    cleanup = monitorVideoStalls(element, { nativeHls: true, reload });
+    for (let time = 1000; time <= 30000; time += 1000) await tick(time, time / 1000);
+    expect(element.pause).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("does not count dropped frames as presented on a browser without frame callbacks", async () => {
+    Object.assign(element, { requestVideoFrameCallback: undefined,
+      getVideoPlaybackQuality: () => ({ totalVideoFrames: Math.floor(now / 33), droppedVideoFrames: Math.floor(now / 33) }) });
+    const allFramesDropped = vi.fn(() => true);
+    cleanup = monitorVideoStalls(element, { allFramesDropped });
+    await tick(5_000, 7);
+    expect(allFramesDropped).toHaveBeenCalledOnce();
+  });
+
   it("escalates from a seek to decoder reload, then reports persistent failure", async () => {
     const reload = vi.fn(); const failed = vi.fn();
     cleanup = monitorVideoStalls(element, { reload, failed });

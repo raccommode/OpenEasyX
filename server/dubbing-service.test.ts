@@ -103,6 +103,15 @@ it("keeps a migrated dub playable during a revision, interruption and failure, t
     const url = `/api/media/${media.id}/stream?dub=fr`;
     const old = await app.inject(url + "&v=legacy");
     expect(old.body).toBe("existing");
+    library.updateProbe(media.id, { duration: 20 });
+    const fallback = `/api/media/${media.id}/hevc/`;
+    const french = await app.inject(fallback + "index.m3u8?dub=fr");
+    expect(french.headers["content-type"]).toContain("application/vnd.apple.mpegurl");
+    expect(french.body).toContain("&dub=fr");
+    expect((await app.inject(fallback + "index.m3u8?dub=de")).statusCode).toBe(404);
+    expect((await app.inject(fallback + "index.m3u8")).body).not.toContain("&dub=");
+    const firstSegment = french.body.split("\n").find((line) => line.startsWith("0.m4s"))!;
+    expect((await app.inject(fallback + firstSegment.replace("&dub=fr", ""))).statusCode).toBe(404);
     expect(old.headers["cache-control"]).toContain("no-cache");
     expect((await app.inject({ url, headers: { "if-none-match": old.headers.etag! } })).statusCode).toBe(304);
     fail = false;
@@ -117,6 +126,7 @@ it("keeps a migrated dub playable during a revision, interruption and failure, t
       partialDubs: [{ id: media.id, language: "fr", originalIntervals: passages }] });
     expect(variant().updateStatus).toBeUndefined();
     expect(variant().playbackVersion).not.toBe("legacy");
+    expect((await app.inject(fallback + firstSegment)).statusCode).toBe(404);
     const next = await app.inject({ url: url + "&v=" + variant().playbackVersion, headers: { "if-range": old.headers.etag!, range: "bytes=0-2" } });
     expect([next.statusCode, next.body]).toEqual([200, "new rendition"]);
     expect(next.headers.etag).not.toBe(old.headers.etag);

@@ -84,6 +84,8 @@ On a phone or tablet the video player supports:
 
 With a mouse, a click plays or pauses, a double click toggles fullscreen and holding on the right plays at 2×. The keyboard keeps Space/K, ←/→, M and F.
 
+If audio plays while the browser drops every video frame, the library player can switch to HEVC on browsers with native HLS and HEVC support. It keeps your position and selected audio track. The server encodes short segments on demand, up to 1080p with NVIDIA NVENC or 720p on CPU, at 30 fps. This can add a short delay after seeking. The original recording and dubbed files stay unchanged.
+
 The cast button sends the video to a TV:
 
 - **Chromecast / Google TV** works in Chrome or Edge when Open EasyX is opened over **HTTPS** (for example through a Synology or Nginx reverse proxy with a certificate); Google only offers its cast API on secure pages. Over plain `http://NAS:3210`, use the browser menu (⋮ → Cast…) to cast the tab.

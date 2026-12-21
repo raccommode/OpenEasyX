@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { Catalog } from "./catalog.js";
+import { HevcPlayback } from "./hevc-playback.js";
 import type { Database } from "./database.js";
 import { LibraryDatabase, type LibraryQuery, type MediaKind } from "./library-database.js";
 import type { DubbingService } from "./dubbing-service.js";
@@ -194,6 +195,22 @@ export function registerLibraryRoutes(app: FastifyInstance<any, any, any, any>, 
     try { return reply.type("image/gif").header("cache-control", "public, max-age=31536000, immutable").send(fs.createReadStream(await catalog.preview(media))); }
     catch (error) { app.log.warn(error, "Animated preview could not be generated"); return reply.status(422).send({ error: "Animated preview is not available" }); }
   });
+
+  const hevc = new HevcPlayback();
+  app.get<{ Params: { id: string; part: string }; Querystring: { dub?: string; v?: string } }>(
+    "/api/media/:id/hevc/:part", async (request, reply) => {
+      const { id, part } = request.params;
+      const { dub, v } = request.query;
+      const media = requiredMedia(id);
+      if (media.kind !== "video" || (dub !== undefined && (typeof dub !== "string" || !dub))) {
+        return reply.code(400).send({ error: "Invalid video or audio track" });
+      }
+      const file = dub ? dubbing?.file(media, dub) : catalog.absolutePath(media);
+      if (!file) return reply.code(404).send({ error: "Dubbed version is unavailable" });
+      const result = await hevc.get(file, media.duration, part, dub, v);
+      return reply.header("cache-control", "private, no-store")
+        .type(typeof result === "string" ? "application/vnd.apple.mpegurl" : "video/mp4").send(result);
+    });
 
   const sendMedia = async (request: FastifyRequest, reply: FastifyReply, id: string) => {
     const media = requiredMedia(id);

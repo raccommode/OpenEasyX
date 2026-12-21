@@ -44,13 +44,16 @@ export function PlayerViewer({ media, context, autoStart = false, close, favorit
   const [preferredDub, setPreferredDub] = useState(() => readPlayerPreference("open-easyx.dubbing-language") || "");
   const [dub, setDub] = useState<{ id: string; language: string; version?: string; failed?: boolean }>();
   const [compatibleId, setCompatibleId] = useState("");
+  const [hevcId, setHevcId] = useState("");
   const [switchingDub, setSwitchingDub] = useState(false);
   const dubRequest = useRef(0);
   const dubbing = useMediaDubbing(media.kind === "video" ? media.id : undefined);
   const currentDub = dub?.id === media.id ? dub : undefined;
   const language = currentDub?.language ?? "";
   const choosingInitialDub = !!preferredDub && !currentDub && media.kind === "video";
-  const streamUrl = dubbingStreamUrl(media.streamUrl, language, compatibleId === media.id, currentDub?.version);
+  const directUrl = dubbingStreamUrl(media.streamUrl, language, compatibleId === media.id, currentDub?.version);
+  const hevc = hevcId === media.id;
+  const streamUrl = hevc ? dubbingStreamUrl(`/api/media/${media.id}/hevc/index.m3u8`, language, false, currentDub?.version) : directUrl;
   const mimeType = language || compatibleId === media.id ? "video/mp4" : media.mimeType;
   const [playbackError, setPlaybackError] = useState("");
   const [retry, setRetry] = useState(0);
@@ -69,7 +72,7 @@ export function PlayerViewer({ media, context, autoStart = false, close, favorit
   const [zoom, setZoom] = useState<ZoomState>(NO_ZOOM); const zoomRef = useRef(zoom); zoomRef.current = zoom; const zoomStart = useRef<ZoomState | undefined>(undefined);
   const [speedHold, setSpeedHold] = useState(false); const holdRate = useRef(1);
   const [seekFlash, setSeekFlash] = useState<{ side: GestureSide; seconds: number; key: number } | undefined>(undefined); const seekFlashTimer = useRef<number | undefined>(undefined);
-  const cast = usePlayerCast(video, { ...media, streamUrl, mimeType }, setNotice, (seconds, resumePlaying) => {
+  const cast = usePlayerCast(video, { ...media, streamUrl: directUrl, mimeType }, setNotice, (seconds, resumePlaying) => {
     const element = video.current; if (!element) return;
     if (recovery.current || element.readyState === 0) {
       recovery.current = { seconds, playing: resumePlaying };
@@ -85,7 +88,7 @@ export function PlayerViewer({ media, context, autoStart = false, close, favorit
   };
   const useCompatiblePlayback = () => {
     const element = video.current;
-    if (!element || (!language && compatibleId === media.id)) return false;
+    if (!element || hevc || (!language && compatibleId === media.id)) return false;
     element.autoplay = false;
     setPlaybackError(""); setWaiting(true); setPlaying(false);
     if (language) {
@@ -249,7 +252,7 @@ export function PlayerViewer({ media, context, autoStart = false, close, favorit
   }, [media.id, media.kind]);
   useEffect(() => {
     lastSaved.current = 0; autoHide.current?.cancel();
-    recovery.current = undefined; setDub(undefined); setCompatibleId(""); setPlaybackError(""); setSwitchingDub(false);
+    recovery.current = undefined; setDub(undefined); setCompatibleId(""); setHevcId(""); setPlaybackError(""); setSwitchingDub(false);
     if (media.kind === "video" && video.current) {
       video.current.autoplay = autoStart;
       if (!video.current.hasAttribute("src")) video.current.load();
@@ -287,9 +290,21 @@ export function PlayerViewer({ media, context, autoStart = false, close, favorit
   useEffect(() => {
     const element = video.current;
     if (media.kind !== "video" || !element) return;
+    const tryHevc = () => {
+      if (hevc || !media.duration || !element.canPlayType("application/vnd.apple.mpegurl")
+        || !element.canPlayType('video/mp4; codecs="hvc1.1.6.L120.B0"')) return false;
+      recovery.current = restorePoint(element);
+      setCurrentTime(recovery.current.seconds);
+      element.autoplay = false;
+      setWaiting(true); setPlaybackError(""); setHevcId(media.id);
+      setNotice("The browser dropped the video frames. Switching to HEVC playback.");
+      return true;
+    };
     return monitorVideoStalls(element, {
+      nativeHls: hevc,
+      allFramesDropped: tryHevc,
       reload: reloadPlayback,
-      failed: () => failPlayback("The video image is still frozen. Try reloading the video.", true),
+      failed: () => { if (!tryHevc()) failPlayback("The video image is still frozen. Try reloading the video.", true); },
     });
   }, [media.id, media.kind, streamUrl, retry]);
   useEffect(() => {
@@ -338,7 +353,7 @@ export function PlayerViewer({ media, context, autoStart = false, close, favorit
           else if (pending && !pending.playing) { element.pause(); setWaiting(false); }
         }}
         onError={(event) => { const code = event.currentTarget.error?.code; failPlayback(code === 3 || code === 4 ? "This video could not be decoded. Its format may not be supported by this browser." : "The video could not be loaded. Check the connection and try again.", code === 3 || code === 4); }}
-        onTimeUpdate={(event) => { setCurrentTime(event.currentTarget.currentTime); void save(); }} onProgress={(event) => { const element = event.currentTarget; if (element.buffered.length) setBuffered(element.buffered.end(element.buffered.length - 1)); }}
+        onTimeUpdate={(event) => { if (!recovery.current) { setCurrentTime(event.currentTarget.currentTime); void save(); } }} onProgress={(event) => { const element = event.currentTarget; if (element.buffered.length) setBuffered(element.buffered.end(element.buffered.length - 1)); }}
         onPlay={() => { setPlaying(true); reveal(); }} onPlaying={() => { setPlaying(true); setWaiting(false); setPlaybackError(""); }} onPause={() => { setPlaying(false); setWaiting(false); void save(false, true); }} onWaiting={() => setWaiting(true)} onCanPlay={() => setWaiting(false)}
         onVolumeChange={(event) => { setVolume(event.currentTarget.volume); setMuted(event.currentTarget.muted); initialAudio.current = { volume: event.currentTarget.volume, muted: event.currentTarget.muted }; savePlayerAudio(initialAudio.current); }} onEnded={() => void next()}>
         {subtitles?.tracks.map((track) => <track key={`${track.id}-${track.updatedAt}`} data-track-id={track.id} kind="subtitles" src={track.url} srcLang={track.language} label={track.label}/>)}

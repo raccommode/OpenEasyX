@@ -54,13 +54,19 @@ type FrameVideo = HTMLVideoElement & {
 };
 
 function decodedFrames(element: FrameVideo) {
-  if (typeof element.getVideoPlaybackQuality === "function") return element.getVideoPlaybackQuality().totalVideoFrames;
+  if (typeof element.getVideoPlaybackQuality === "function") {
+    const quality = element.getVideoPlaybackQuality();
+    return quality.totalVideoFrames - (quality.droppedVideoFrames ?? 0);
+  }
   return typeof element.webkitDecodedFrameCount === "number" ? element.webkitDecodedFrameCount : undefined;
 }
 
 export function monitorVideoStalls(element: HTMLVideoElement, options: {
   /** Live streams must also recover when buffering stops the playback clock. */
   live?: boolean;
+  /** Native HLS can report presented frames only through the quality counters. */
+  nativeHls?: boolean;
+  allFramesDropped?: () => boolean;
   reload?: (attempt: number) => void;
   failed?: () => void;
 } = {}) {
@@ -99,7 +105,7 @@ export function monitorVideoStalls(element: HTMLVideoElement, options: {
   document.addEventListener("visibilitychange", playbackBaseline);
 
   const timer = window.setInterval(() => {
-    if (!hasFrameCallback && hasFrameCounter) {
+    if ((!hasFrameCallback || options.nativeHls) && hasFrameCounter) {
       const nextDecodedFrames = decodedFrames(element);
       if (nextDecodedFrames !== undefined && nextDecodedFrames > (previousDecodedFrames ?? 0)) {
         noteRenderedVideoFrame(state, performance.now(), element.currentTime);
@@ -111,6 +117,19 @@ export function monitorVideoStalls(element: HTMLVideoElement, options: {
     if (element.paused || element.ended || document.hidden) { playbackBaseline(); return; }
     if (!element.seeking && Math.abs(element.currentTime - lastPlaybackTime) > 0.01) lastPlaybackAt = now;
     lastPlaybackTime = element.currentTime;
+    // Safari can play the audio while rejecting every video frame, alternating
+    // between HAVE_CURRENT_DATA and HAVE_ENOUGH_DATA without a media error.
+    if (options.allFramesDropped && !element.seeking && document.hasFocus()
+      && now - state.lastFrameAt >= VIDEO_STALL_THRESHOLD_MS
+      && element.currentTime - state.lastFrameMediaTime >= VIDEO_STALL_MIN_ADVANCE_SECONDS) {
+      const quality = element.getVideoPlaybackQuality?.();
+      if (quality && quality.totalVideoFrames >= 12 && quality.droppedVideoFrames === quality.totalVideoFrames
+        && options.allFramesDropped()) {
+        // The replacement source gets its own monitor.
+        recovering = true;
+        return;
+      }
+    }
     const liveStalled = options.live
       && now - Math.max(state.lastFrameAt, lastPlaybackAt) >= LIVE_STALL_THRESHOLD_MS
       && now - state.lastRecoveryAt >= VIDEO_STALL_RECOVERY_COOLDOWN_MS;
